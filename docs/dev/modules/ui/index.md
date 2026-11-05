@@ -93,6 +93,13 @@ Baseline object overlay минимален: bbox всех текущих `Tracke
 
 Основное окно стартует fullscreen. `F11` неограниченно переключает fullscreen/windowed state. Main video занимает основную область, preview находится в её правом нижнем углу, а компактная нижняя operational bar остаётся отдельной постоянной полосой.
 
+Если `FramePacket` содержит `capture_timestamp_ns`, отдельная полоса над
+operational bar показывает последнее время захвата каждой камеры независимо,
+в секундах с шестью знаками после запятой. Обновление одной камеры не стирает
+последние показания остальных. Метки остаются отдельными UI-элементами и не
+попадают в пиксели кадра или видеозапись. Начало отсчёта принадлежит sender
+session каждой камеры; значения разных камер не являются общей шкалой времени.
+
 Diagnostic launcher при наличии localhost camera явно включает в operational bar
 `NOW HH:MM:SS.mmm`; normal production launcher этот debug clock не показывает.
 Clock не заменяет mode/motor/connection controls, а Emergency остаётся самым

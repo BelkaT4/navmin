@@ -48,8 +48,14 @@ source.type = rtsp     → GStreamerRtspSource
 RTP/JPEG path:
 
 ```text
-udpsrc → rtpjpegdepay → jpegdec → videoconvert → BGR appsink
+udpsrc → zero-latency rtpjitterbuffer → rtpjpegdepay → jpegdec → videoconvert → BGR appsink
 ```
+
+`FramePacket.receive_timestamp_ns` остаётся временем приёма после decode.
+Если sender заполняет RTP timestamp временем сенсора, GStreamer source отдельно
+публикует `FramePacket.capture_timestamp_ns` в наносекундах относительно первого
+кадра sender session. Это время можно вывести в секундах делением на `1e9`;
+оно не является Unix time и не синхронизирует часы разных Raspberry Pi.
 
 RTSP v1 path:
 
@@ -71,6 +77,19 @@ emit-signals=true max-buffers=<source.buffer-size> drop=true sync=false
 Для prototype `buffer-size = 1`; source и `VisionPipeline` не образуют processing FIFO. `receive_timestamp_ns` ставится monotonic clock в момент application-side получения decoded frame. Текущие transport не формируют согласованный cross-camera `capture_id`, поэтому source публикует `capture_id = None` до отдельного stereo-pairing решения.
 
 RTP/JPEG config использует `source.bind-address`, `source.port` и `source.buffer-size`. Принятая port mapping: Overview `8888`, Stereo Left `8889`, Stereo Right `8890`. `bind-address` относится к локальному PC receiver; IP Raspberry Pi/source sender задаётся на стороне sender.
+
+#### Raspberry Pi RTP/JPEG sender
+
+Общий sender расположен в `tools/pi_camera_rtp_sender.py`, параметры запуска
+для конкретных ролей задаются в `tools/*camera.service.override`. При обновлении
+камеры на Raspberry Pi локального изменения override недостаточно: нужно
+проверить фактический `systemd` `ExecStart` на устройстве. Запрошенные sender
+`width/height` не гарантируют такой же размер после декодирования; receiver
+должен использовать размеры из GStreamer sample caps, а они должны совпадать с
+image size calibration без скрытого crop/resize. Sender передаёт
+`capture_timestamp_ns` как RTP timestamp относительно начала sender session;
+его контракт и преобразование в секунды описаны выше и в
+`docs/dev/architecture/contracts.md`.
 
 RTSP config использует `source.uri`, `source.protocol`, `source.decoder-mode`, `source.latency-ms`, `source.drop-on-latency` и `source.buffer-size`. Endpoint целиком задаётся URI; RTP/JPEG bind address/port к RTSP branch не относятся.
 

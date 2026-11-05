@@ -30,6 +30,7 @@ RTP_JPEG_CAPS = (
 )
 RTP_JPEG_GSTREAMER_ELEMENTS = (
     "udpsrc",
+    "rtpjitterbuffer",
     "rtpjpegdepay",
     "jpegdec",
     "videoconvert",

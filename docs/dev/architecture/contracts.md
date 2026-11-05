@@ -26,6 +26,7 @@ class FramePacket:
     capture_id: int | None
     receive_timestamp_ns: int
     image: np.ndarray
+    capture_timestamp_ns: int | None = None
 ```
 
 Правила:
@@ -36,6 +37,7 @@ class FramePacket:
 - обычная идентичность кадра — `camera + generation + frame_id`;
 - `capture_id` нужен только для Stereo Left / Stereo Right; для Overview он равен `None`;
 - `receive_timestamp_ns` фиксируется через `time.monotonic_ns()` после полного decode исходного кадра;
+- `capture_timestamp_ns` — необязательное время кадра относительно начала sender camera session; RTP/JPEG sender может передать его через RTP timestamp. Это поле находится в clock domain источника и не сравнивается напрямую с `receive_timestamp_ns` или часами другой камеры. При перезапуске sender отсчёт начинается заново;
 - `image` — публичный **working frame**, `np.ndarray`, `uint8`, BGR, форма `(height, width, 3)`;
 - для Overview working frame уже undistorted;
 - для Stereo Left / Stereo Right working frame уже rectified;

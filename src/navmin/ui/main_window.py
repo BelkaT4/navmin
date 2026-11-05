@@ -93,6 +93,11 @@ LOGGER = logging.getLogger(__name__)
 _OPERATOR_MOTION_SUBMIT_INTERVAL_NS = 50_000_000
 
 _REQUIRED_CAMERAS = (CameraRole.OVERVIEW, CameraRole.STEREO_LEFT)
+_CAMERA_TIME_LABELS = {
+    CameraRole.OVERVIEW: "OV",
+    CameraRole.STEREO_LEFT: "L",
+    CameraRole.STEREO_RIGHT: "R",
+}
 _DISPLAY_CAMERA_ORDER = (*_REQUIRED_CAMERAS, CameraRole.STEREO_RIGHT)
 _DISTANCE_MODE_OPTIONS = (
     (DistanceMeasurementMode.CONSTANT, "Константа"),
@@ -425,6 +430,21 @@ class MainWindow(QMainWindow):
         self.now_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.now_label.setFixedSize(175, 40)
         self.now_label.setVisible(show_diagnostic_clock)
+        self.capture_time_labels: dict[CameraRole, QLabel] = {}
+        capture_time_layout = QHBoxLayout()
+        capture_time_layout.setContentsMargins(10, 2, 10, 2)
+        capture_time_layout.setSpacing(12)
+        self.capture_time_bar = QWidget()
+        for camera, short_name in _CAMERA_TIME_LABELS.items():
+            label = QLabel(f"{short_name} —")
+            label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            label.setFixedWidth(190)
+            self.capture_time_labels[camera] = label
+            capture_time_layout.addWidget(label)
+        capture_time_layout.addStretch(1)
+        self.capture_time_bar.setLayout(capture_time_layout)
+        self.capture_time_bar.setFixedHeight(30)
+        self.capture_time_bar.setVisible(False)
         self.emergency_button = QPushButton("EMERGENCY")
         self.emergency_button.setFixedSize(190, 48)
         self.emergency_button.setStyleSheet(
@@ -455,6 +475,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self.video_area, 1)
+        layout.addWidget(self.capture_time_bar, 0)
         layout.addWidget(self.operational_bar, 0)
         self.setCentralWidget(central)
         self.setWindowTitle("BelkaT4 / NavMin")

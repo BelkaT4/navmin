@@ -482,7 +482,10 @@ class TurretWorker:
             else None
         )
         candidates = _deduplicate_candidates(last_known, serial.baudrate, 9600)
-        _LOGGER.info("Turret recovery started on port %s", serial.port)
+        if self._startup_emulate_stm32:
+            _LOGGER.info("Turret software-emulator recovery started")
+        else:
+            _LOGGER.info("Turret recovery started on port %s", serial.port)
 
         for candidate in candidates:
             if self._stop_token.is_stop_requested():

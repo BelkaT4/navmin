@@ -414,6 +414,8 @@ def _apply_localhost_calibration_overrides(
 def _planned_preflight_inputs(
     selection: DiagnosticSelection,
     inputs: LoadedApplicationInputs,
+    *,
+    enable_stereo_right: bool = False,
 ) -> LoadedApplicationInputs:
     """Apply only pure endpoint/calibration overrides for the planned profile."""
     inputs = _apply_localhost_calibration_overrides(selection, inputs)
@@ -494,6 +496,11 @@ def _parser() -> argparse.ArgumentParser:
             "Use built-in 320x240 diagnostic config/calibrations. "
             "Allowed only with localhost/localhost/pty."
         ),
+    )
+    parser.add_argument(
+        "--enable-stereo-right",
+        action="store_true",
+        help="Keep the configured Stereo Right camera enabled.",
     )
     parser.add_argument(
         "--overview",
@@ -607,7 +614,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
 
         try:
-            planned_inputs = _planned_preflight_inputs(selection, inputs)
+            planned_inputs = _planned_preflight_inputs(
+                selection,
+                inputs,
+                enable_stereo_right=args.enable_stereo_right,
+            )
             report = run_startup_preflight(
                 planned_inputs,
                 selection=StartupBackendSelection(
