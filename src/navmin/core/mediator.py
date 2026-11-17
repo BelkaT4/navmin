@@ -144,6 +144,12 @@ class MotionCalibrationCorrectionPort(Protocol):
     ) -> MoveRelativeCommand: ...
 
 
+class BacklashCalibrationPort(Protocol):
+    """Mechanics-only reversal delays independent of camera profiles."""
+
+    def delay(self, axis: str, from_direction: int) -> float | None: ...
+
+
 class StereoDistanceCandidatePort(Protocol):
     """Narrow internal result shape produced by the stereo distance worker."""
 
@@ -854,6 +860,8 @@ class Mediator:
         """Submit one wizard-owned baseline move without active click correction."""
         if not isinstance(command, MoveRelativeCommand):
             raise TypeError("command must be MoveRelativeCommand")
+        if self._backlash_calibration_active:
+            return False
         state = self._turret_state
         if (
             camera is not self._main_camera
@@ -867,6 +875,46 @@ class Mediator:
             return False
         self._turret.submit_move_relative(command)
         return True
+
+    def submit_backlash_calibration_move(
+        self, command: MoveRelativeCommand
+    ) -> bool:
+        """Submit a mechanics-only move reserved by the backlash wizard."""
+        if not isinstance(command, MoveRelativeCommand):
+            raise TypeError("command must be MoveRelativeCommand")
+        if not self._backlash_calibration_active:
+            return False
+        state = self._turret_state
+        if (
+            state.connection_state is not TurretConnectionState.READY
+            or state.motor_state is not MotorState.ON
+            or state.control_mode is not TurretControlMode.RELATIVE
+            or self._pending_control_mode is not None
+        ):
+            return False
+        self._turret.submit_move_relative(command)
+        return True
+
+    def begin_backlash_calibration(self) -> bool:
+        """Reserve relative motion for one standalone calibration session."""
+        state = self._turret_state
+        if (
+            self._backlash_calibration_active
+            or state.connection_state is not TurretConnectionState.READY
+            or state.motor_state is not MotorState.ON
+            or state.control_mode is not TurretControlMode.RELATIVE
+            or self._pending_control_mode is not None
+        ):
+            return False
+        self._backlash_calibration_active = True
+        return True
+
+    def end_backlash_calibration(self) -> None:
+        self._backlash_calibration_active = False
+
+    @property
+    def backlash_calibration_active(self) -> bool:
+        return self._backlash_calibration_active
 
     def request_target_selection(
         self,
@@ -1110,6 +1158,8 @@ class Mediator:
     def request_control_mode(self, mode: TurretControlMode) -> bool:
         if not isinstance(mode, TurretControlMode):
             raise TypeError("mode must be TurretControlMode")
+        if self._backlash_calibration_active:
+            return False
         if not self._turret.set_control_mode(mode):
             self._emit_operator_action(
                 "control_mode_request",

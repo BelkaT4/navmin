@@ -140,6 +140,7 @@ class UiRuntimeDependencies:
     recording_runtime: RecordingRuntime | None = None
     start_recording: Callable[[CameraRole, int, int], RecordingSessionInfo] | None = None
     motion_calibration_runtime: MotionCalibrationRuntime | None = None
+    backlash_calibration_runtime: BacklashCalibrationRuntime | None = None
     begin_motion_calibration_profile: Callable[[MotionProfile], None] | None = None
     restore_motion_calibration_profile: Callable[[], None] | None = None
     video_latency_calibration_states: (
@@ -191,6 +192,7 @@ class ApplicationRuntime:
         tracking_visualization_config: TrackingVisualizationConfig,
         ui_config: UiConfig,
         motion_calibration_runtime: MotionCalibrationRuntime,
+        backlash_calibration_runtime: BacklashCalibrationRuntime | None = None,
         recording_runtime: RecordingRuntime | None = None,
         vision_processor_selections: Mapping[CameraRole, VisionProcessorSelection] | None = None,
     ) -> None:
@@ -219,6 +221,7 @@ class ApplicationRuntime:
         self.mediator = mediator
         self.recording_runtime = recording_runtime or RecordingRuntime(Path("recordings"))
         self.motion_calibration_runtime = motion_calibration_runtime
+        self.backlash_calibration_runtime = backlash_calibration_runtime
         self._runtime_vision_processor_selections = (
             {}
             if vision_processor_selections is None
@@ -302,6 +305,7 @@ class ApplicationRuntime:
             recording_runtime=self.recording_runtime,
             start_recording=self.start_recording,
             motion_calibration_runtime=self.motion_calibration_runtime,
+            backlash_calibration_runtime=self.backlash_calibration_runtime,
             begin_motion_calibration_profile=self.begin_motion_calibration_profile,
             restore_motion_calibration_profile=self.restore_motion_calibration_profile,
             video_latency_calibration_states=(
@@ -1009,6 +1013,7 @@ def build_application_runtime(
         config.turret,
         config.tracking_control,
         transport_factory=selected_factories.turret_transport_factory,
+        imu_states=None if imu_runtime is None else imu_runtime.state_updates,
     )
     motion_calibration_runtime = MotionCalibrationRuntime.load(
         path=motion_calibration_path,
@@ -1127,6 +1132,7 @@ def build_application_runtime(
         tracking_visualization_config=config.tracking_visualization,
         ui_config=config.ui,
         motion_calibration_runtime=motion_calibration_runtime,
+        backlash_calibration_runtime=backlash_calibration_runtime,
         recording_runtime=recording_runtime,
         vision_processor_selections=vision_processor_selections,
     )

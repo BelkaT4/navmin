@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from navmin.backlash_calibration import BacklashCalibrationRuntime
 from navmin.concurrency import LatestValue
 from navmin.config.models import (
     AimingConfig,
@@ -76,6 +77,7 @@ from navmin.recording_adapter import assemble_recording_frame_packet
 from navmin.vision.candidate_selection import candidate_at_point
 from navmin.vision.processor import VisionProcessorSelection, VisionTrackingDiagnostics
 
+from .backlash_calibration_window import BacklashCalibrationWindow
 from .bridge import CameraUiBinding, UiStatePump
 from .imu_window import ImuWindow
 from .input_runtime import OperatorInputRuntime, OperatorInputSnapshot
@@ -201,6 +203,7 @@ class MainWindow(QMainWindow):
         recording_runtime: RecordingRuntime | None = None,
         start_recording: Callable[[CameraRole, int, int], RecordingSessionInfo] | None = None,
         motion_calibration_runtime: MotionCalibrationRuntime | None = None,
+        backlash_calibration_runtime: BacklashCalibrationRuntime | None = None,
         begin_motion_calibration_profile: Callable[[MotionProfile], None] | None = None,
         restore_motion_calibration_profile: Callable[[], None] | None = None,
         video_latency_calibration_states: (

@@ -137,6 +137,7 @@ class TurretWorker:
         *,
         transport_factory: TransportFactory | None = None,
         cooperative_wait: CooperativeWait = _default_wait,
+        imu_states: LatestValue[ImuRuntimeState] | None = None,
     ) -> None:
         if not isinstance(config, TurretConfig):
             raise TypeError("config must be TurretConfig")
@@ -152,6 +153,7 @@ class TurretWorker:
         )
         self._transport_factory = transport_factory or self._default_transport_factory
         self._cooperative_wait = cooperative_wait
+        self._imu_states = imu_states
 
         self._stop_token = StopToken()
         self._thread: Thread | None = None

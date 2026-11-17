@@ -142,6 +142,7 @@ class AxisPid:
         proportional_offset: float = 0.0,
         integral_offset: float = 0.0,
         feed_forward: float = 0.0,
+        integrate: bool = True,
     ) -> float:
         error_value = _require_nonnegative_or_signed_finite(
             real_error, name="real_error"
