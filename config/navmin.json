@@ -106,7 +106,7 @@
     "directory": "recordings"
   },
   "imu": {
-    "enabled": false,
+    "enabled": true,
     "bind-address": "0.0.0.0",
     "port": 8891,
     "expected-source": null,
