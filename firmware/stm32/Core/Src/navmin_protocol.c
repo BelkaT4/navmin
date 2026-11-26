@@ -5,6 +5,7 @@
 #define NAVMIN_REQUEST_HEADER_LENGTH UINT8_C(6)
 #define NAVMIN_CRC_LENGTH UINT8_C(2)
 #define NAVMIN_RESPONSE_RESULT_OFFSET UINT8_C(6)
+#define NAVMIN_RESPONSE_PAYLOAD_OFFSET UINT8_C(7)
 
 static uint16_t read_u16_le(const uint8_t *bytes)
 {
@@ -42,6 +43,7 @@ static uint8_t expected_payload_length(uint8_t command_code, bool *known)
     *known = true;
     switch (command_code) {
     case NAVMIN_COMMAND_PING:
+    case NAVMIN_COMMAND_GET_STATUS:
     case NAVMIN_COMMAND_EMERGENCY_STOP:
     case NAVMIN_COMMAND_MOTOR_ON:
     case NAVMIN_COMMAND_MOTOR_OFF:
@@ -63,20 +65,26 @@ static uint8_t encode_response(
     uint16_t request_id,
     uint8_t command_code,
     navmin_result_code_t result,
-    uint8_t output[NAVMIN_MIN_RESPONSE_LENGTH]
+    const uint8_t *payload,
+    uint8_t payload_length,
+    uint8_t output[NAVMIN_MAX_RESPONSE_LENGTH]
 )
 {
+    uint8_t response_length = (uint8_t)(NAVMIN_MIN_RESPONSE_LENGTH + payload_length);
     uint16_t crc;
 
     output[0] = NAVMIN_START_BYTE_0;
     output[1] = NAVMIN_START_BYTE_1;
-    output[2] = NAVMIN_MIN_RESPONSE_LENGTH;
+    output[2] = response_length;
     write_u16_le(&output[3], request_id);
     output[5] = command_code;
     output[NAVMIN_RESPONSE_RESULT_OFFSET] = (uint8_t)result;
-    crc = navmin_crc16_modbus(&output[2], NAVMIN_MIN_RESPONSE_LENGTH - 4U);
-    write_u16_le(&output[7], crc);
-    return NAVMIN_MIN_RESPONSE_LENGTH;
+    if (payload_length > 0U && payload != NULL) {
+        memcpy(&output[NAVMIN_RESPONSE_PAYLOAD_OFFSET], payload, payload_length);
+    }
+    crc = navmin_crc16_modbus(&output[2], (size_t)response_length - 4U);
+    write_u16_le(&output[response_length - NAVMIN_CRC_LENGTH], crc);
+    return response_length;
 }
 
 static bool cache_signature_matches(
@@ -142,7 +150,9 @@ static void process_valid_request(
     uint8_t command_code = frame[5];
     uint8_t payload_length = (uint8_t)(frame_length - NAVMIN_MIN_REQUEST_LENGTH);
     const uint8_t *payload = &frame[NAVMIN_REQUEST_HEADER_LENGTH];
-    uint8_t response[NAVMIN_MIN_RESPONSE_LENGTH];
+    uint8_t response[NAVMIN_MAX_RESPONSE_LENGTH];
+    uint8_t response_payload[NAVMIN_MAX_RESPONSE_PAYLOAD_LENGTH];
+    uint8_t response_payload_length = 0U;
     uint8_t response_length;
     navmin_result_code_t result;
     bool known;
@@ -168,7 +178,13 @@ static void process_valid_request(
         }
         protocol->expected_request_id = (uint16_t)(request_id + UINT16_C(1));
         result = payload_length == 0U ? NAVMIN_RESULT_OK : NAVMIN_RESULT_PARSE_ERROR;
-        response_length = encode_response(request_id, command_code, result, response);
+        response_length = encode_response(
+            request_id,
+            command_code,
+            result,
+            NULL,
+            0U,
+            response);
         cache_transaction(
             &protocol->retry_cache,
             request_id,
@@ -189,6 +205,8 @@ static void process_valid_request(
             request_id,
             command_code,
             NAVMIN_RESULT_INVALID_REQUEST_ID,
+            NULL,
+            0U,
             response);
         emit_response(response_sink, response_context, response, response_length);
         return;
@@ -199,6 +217,8 @@ static void process_valid_request(
             request_id,
             command_code,
             NAVMIN_RESULT_INVALID_REQUEST_ID,
+            NULL,
+            0U,
             response);
         emit_response(response_sink, response_context, response, response_length);
         return;
@@ -211,6 +231,19 @@ static void process_valid_request(
         result = NAVMIN_RESULT_PARSE_ERROR;
     } else if (command_code == NAVMIN_COMMAND_PING) {
         result = NAVMIN_RESULT_OK;
+    } else if (command_code == NAVMIN_COMMAND_GET_STATUS) {
+        if (protocol->executor.get_status == NULL) {
+            result = NAVMIN_RESULT_INTERNAL_ERROR;
+        } else {
+            result = protocol->executor.get_status(
+                protocol->executor.context,
+                &response_payload[0]);
+            if ((uint8_t)result > (uint8_t)NAVMIN_RESULT_INTERNAL_ERROR) {
+                result = NAVMIN_RESULT_INTERNAL_ERROR;
+            } else if (result == NAVMIN_RESULT_OK) {
+                response_payload_length = NAVMIN_STATUS_RESPONSE_PAYLOAD_LENGTH;
+            }
+        }
     } else if (protocol->executor.execute_command == NULL) {
         result = NAVMIN_RESULT_INTERNAL_ERROR;
     } else {
@@ -226,7 +259,13 @@ static void process_valid_request(
     }
 
     protocol->expected_request_id = (uint16_t)(request_id + UINT16_C(1));
-    response_length = encode_response(request_id, command_code, result, response);
+    response_length = encode_response(
+        request_id,
+        command_code,
+        result,
+        response_payload_length == 0U ? NULL : response_payload,
+        response_payload_length,
+        response);
     cache_transaction(
         &protocol->retry_cache,
         request_id,

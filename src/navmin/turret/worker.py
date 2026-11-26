@@ -30,7 +30,7 @@ from navmin.lifecycle import StopToken, stop_and_join
 
 from .controller import ControllerError, TurretController
 from .hal import RelativeMoveLimitError, TurretHal
-from .protocol import ResultCode
+from .protocol import ResultCode, TurretStatus
 from .session import (
     SessionError,
     SessionResult,
@@ -42,6 +42,7 @@ from .transport import PhysicalTransport, SerialTransport, TransportError
 _LOGGER = logging.getLogger(__name__)
 _BACKOFF_SECONDS = (0.25, 0.5, 1.0, 2.0)
 _IDLE_WAIT_SECONDS = 0.01
+_STATUS_IDLE_INTERVAL_SECONDS = 1.0
 _DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 2.0
 
 
@@ -506,7 +507,7 @@ class TurretWorker:
                         self._close_transport()
                         return False
                     if config_status is _RecoveryConfigStatus.EMERGENCY_HANDLED:
-                        if not self._complete_recovery_motor_off_boundary():
+                        if not self._complete_recovery_status_boundary():
                             self._close_transport()
                             return False
                         continue
@@ -561,13 +562,18 @@ class TurretWorker:
             if emergency is None or emergency.result is not ResultCode.OK:
                 return False
             self._clear_emergency_signal_if_serviced()
-            return self._complete_recovery_motor_off_boundary()
+            return self._complete_recovery_status_boundary()
 
-    def _complete_recovery_motor_off_boundary(self) -> bool:
-        hal = self._hal_required()
-        with hal.defer_pending_config_drain():
-            motor_off = self._controller_required().motor_off()
-        return self._session_result_ok(motor_off)
+    def _complete_recovery_status_boundary(self) -> bool:
+        status = self._read_status_snapshot()
+        if status is None:
+            return False
+        if status.motion_active:
+            _LOGGER.error(
+                "STM32 still reports active motion after recovery Emergency"
+            )
+            return False
+        return True
 
     def _stabilize_recovery_config(self) -> bool:
         """Apply freshest accepted config before final SET_CONFIG/READY."""
@@ -680,6 +686,10 @@ class TurretWorker:
             self._handle_motion(motion_snapshot.revision, motion_snapshot.value)
             return True
 
+        if self._status_poll_due():
+            self._poll_status_and_apply_pending_baud()
+            return True
+
         return False
 
     def _handle_calibration(self, intent: _CalibrationIntent) -> None:
@@ -760,11 +770,10 @@ class TurretWorker:
                     )
 
         if old.serial.baudrate != new.serial.baudrate:
-            if self._hal_required().motor_state is MotorState.OFF:
-                self._apply_pending_baud_if_safe()
-            else:
+            status = self._read_status_snapshot()
+            if status is not None and not self._apply_pending_baud_if_safe(status):
                 _LOGGER.info(
-                    "Turret baud transition to %d deferred until confirmed MOTOR_OFF",
+                    "Turret baud transition to %d deferred until motion stops",
                     new.serial.baudrate,
                 )
         self._publish_state(TurretConnectionState.READY)
@@ -784,15 +793,18 @@ class TurretWorker:
         elif intent.kind is _ControlKind.MOTOR_OFF:
             result = controller.motor_off()
             self._handle_session_result(result)
-            if self._session_result_ok(result):
-                self._apply_pending_baud_if_safe()
+            if (
+                self._session_result_ok(result)
+                and self._transport_required().baudrate
+                != self._desired_config.serial.baudrate
+            ):
+                self._poll_status_and_apply_pending_baud()
         elif intent.kind is _ControlKind.MOTOR_ON:
             if (
-                self._hal_required().motor_state is MotorState.OFF
-                and not self._apply_pending_baud_if_safe()
+                self._transport_required().baudrate
+                != self._desired_config.serial.baudrate
             ):
-                self._publish_state(TurretConnectionState.READY)
-                return
+                self._poll_status_and_apply_pending_baud()
             result = controller.motor_on()
             self._handle_session_result(result)
         self._publish_state(TurretConnectionState.READY)
@@ -818,6 +830,11 @@ class TurretWorker:
         response = self._controller_required().emergency_stop()
         if response is not None and response.result is ResultCode.OK:
             self._clear_emergency_signal_if_serviced()
+            if (
+                self._transport_required().baudrate
+                != self._desired_config.serial.baudrate
+            ):
+                self._poll_status_and_apply_pending_baud()
         if self.video_latency_calibration_active:
             self._release_video_latency_calibration()
         self._publish_state(TurretConnectionState.READY)
@@ -844,13 +861,42 @@ class TurretWorker:
             if session is not None and not session.emergency_pending:
                 self._emergency_signal.clear()
 
-    def _apply_pending_baud_if_safe(self) -> bool:
-        hal = self._hal_required()
+    def _read_status_snapshot(self) -> TurretStatus | None:
+        result = self._hal_required().get_status()
+        self._handle_session_result(result)
+        response = result.response
+        if (
+            response is None
+            or response.result is not ResultCode.OK
+            or not isinstance(response.status, TurretStatus)
+        ):
+            return None
+        return response.status
+
+    def _status_poll_due(self) -> bool:
+        idle_seconds = self._session_required().successful_exchange_idle_seconds()
+        return (
+            idle_seconds is not None
+            and idle_seconds >= _STATUS_IDLE_INTERVAL_SECONDS
+        )
+
+    def _poll_status_and_apply_pending_baud(self) -> TurretStatus | None:
+        status = self._read_status_snapshot()
+        if status is None:
+            return None
+        if not status.motion_active:
+            self._apply_pending_baud_if_safe(status)
+        self._publish_state(TurretConnectionState.READY)
+        return status
+
+    def _apply_pending_baud_if_safe(self, status: TurretStatus) -> bool:
+        if not isinstance(status, TurretStatus):
+            raise TypeError("status must be TurretStatus")
         transport = self._transport_required()
         desired = self._desired_config.serial.baudrate
         if transport.baudrate == desired:
             return True
-        if hal.motor_state is not MotorState.OFF:
+        if status.motion_active:
             return False
         response = self._session_required().set_baudrate(desired)
         if response.result is not ResultCode.OK:

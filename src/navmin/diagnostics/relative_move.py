@@ -152,7 +152,7 @@ def execute_relative_move_diagnostic(
         )
         _require_safe_initial_state(state)
         output(
-            "Turret READY: recovery confirmed MOTOR_OFF and RELATIVE mode. "
+            "Turret READY: GET_STATUS reports MOTOR_OFF and RELATIVE mode. "
             "No move has been sent."
         )
 

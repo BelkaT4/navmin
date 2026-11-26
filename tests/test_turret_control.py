@@ -465,6 +465,29 @@ def test_hal_dynamic_stm32_config_is_latest_only_during_in_flight_operation() ->
     assert hal.pending_config_revision is None
 
 
+def test_get_status_synchronizes_confirmed_motor_state_without_other_side_effects() -> None:
+    endpoint = FakeStm32Endpoint(configured=True, motors_on=True, motion_active=False)
+    _, hal, _, _, _ = _stack(transport=FakeTransport(endpoint))
+
+    assert hal.motor_state is MotorState.UNKNOWN
+    result = hal.get_status()
+    assert result.response is not None
+    assert result.response.result is ResultCode.OK
+    assert result.response.status is not None
+    assert result.response.status.configured is True
+    assert result.response.status.motion_active is False
+    assert hal.motor_state is MotorState.ON
+
+    endpoint.set_status(motors_on=False)
+    hal.get_status()
+    assert hal.motor_state is MotorState.OFF
+
+    endpoint.queue_response(FakeResponseSpec(result=ResultCode.INTERNAL_ERROR))
+    endpoint.set_status(motors_on=True)
+    hal.get_status()
+    assert hal.motor_state is MotorState.OFF
+
+
 def test_motor_state_changes_only_after_matching_ok() -> None:
     endpoint = FakeStm32Endpoint()
     controller, hal, _, _, _ = _stack(transport=FakeTransport(endpoint))

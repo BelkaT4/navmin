@@ -33,6 +33,7 @@ static navmin_result_code_t execute_set_baudrate(
 )
 {
     uint32_t baudrate;
+    navmin_control_status_t status;
 
     if (payload == NULL || payload_length != NAVMIN_SET_BAUDRATE_PAYLOAD_LENGTH) {
         return NAVMIN_RESULT_PARSE_ERROR;
@@ -42,7 +43,10 @@ static navmin_result_code_t execute_set_baudrate(
     if (!baudrate_is_supported(baudrate)) {
         return NAVMIN_RESULT_INVALID_ARGUMENT;
     }
-    if (app->control.motors_on) {
+    if (!navmin_control_get_status(&app->control, &status)) {
+        return NAVMIN_RESULT_INTERNAL_ERROR;
+    }
+    if (status.motion_active) {
         return NAVMIN_RESULT_INVALID_STATE;
     }
     if (baudrate == app->current_baudrate) {
@@ -56,6 +60,29 @@ static navmin_result_code_t execute_set_baudrate(
        (old) baud and only then consumes this pending switch. */
     app->pending_baudrate = baudrate;
     app->pending_baudrate_valid = true;
+    return NAVMIN_RESULT_OK;
+}
+
+static navmin_result_code_t get_status(void *context, uint8_t *status_flags)
+{
+    navmin_stm32_app_t *app = context;
+    navmin_control_status_t status;
+    uint8_t flags = 0U;
+
+    if (app == NULL || status_flags == NULL ||
+        !navmin_control_get_status(&app->control, &status)) {
+        return NAVMIN_RESULT_INTERNAL_ERROR;
+    }
+    if (status.motors_on) {
+        flags |= NAVMIN_STATUS_FLAG_MOTORS_ON;
+    }
+    if (status.configured) {
+        flags |= NAVMIN_STATUS_FLAG_CONFIGURED;
+    }
+    if (status.motion_active) {
+        flags |= NAVMIN_STATUS_FLAG_MOTION_ACTIVE;
+    }
+    *status_flags = flags;
     return NAVMIN_RESULT_OK;
 }
 
@@ -129,8 +156,9 @@ static bool response_replaces_pending_baud_transaction(
     /* A non-INVALID_REQUEST_ID ordinary response means protocol sequencing has
        accepted a newer transaction and replaced the one-entry retry cache. A
        previously unconfirmed baud switch can no longer be exact-retried and
-       must not remain armed. This also covers protocol-core-owned PING and
-       payload/unknown-command errors that never enter execute_command(). */
+       must not remain armed. This also covers protocol-core-owned PING,
+       GET_STATUS, and payload/unknown-command errors that never enter
+       execute_command(). */
     return response_is_valid_minimum(response, response_length) &&
            response[6] != NAVMIN_RESULT_INVALID_REQUEST_ID &&
            !response_completes_pending_baud_switch(response, response_length);
@@ -191,6 +219,7 @@ void navmin_stm32_app_init(
 
     executor.context = app;
     executor.emergency_stop = emergency_stop;
+    executor.get_status = get_status;
     executor.execute_command = execute_command;
     navmin_protocol_init(&app->protocol, 0U, executor);
 }

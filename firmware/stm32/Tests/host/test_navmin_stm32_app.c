@@ -32,7 +32,7 @@
 typedef struct {
     uint32_t baudrate;
     uint32_t tx_baudrate[16];
-    uint8_t tx_bytes[16][NAVMIN_MIN_RESPONSE_LENGTH];
+    uint8_t tx_bytes[16][NAVMIN_MAX_RESPONSE_LENGTH];
     uint8_t tx_length[16];
     uint32_t tx_count;
     uint32_t apply_count;
@@ -102,7 +102,8 @@ static bool fake_transmit_response(
     uint32_t index = fake->tx_count;
 
     ASSERT_TRUE(index < 16U);
-    ASSERT_TRUE(response_length == NAVMIN_MIN_RESPONSE_LENGTH);
+    ASSERT_TRUE(response_length >= NAVMIN_MIN_RESPONSE_LENGTH);
+    ASSERT_TRUE(response_length <= NAVMIN_MAX_RESPONSE_LENGTH);
     fake->tx_baudrate[index] = fake->baudrate;
     fake->tx_length[index] = response_length;
     memcpy(fake->tx_bytes[index], response, response_length);
@@ -310,7 +311,57 @@ static void test_new_emergency_cancels_unconfirmed_pending_baud_switch(void)
     ASSERT_EQ_U32(43U, navmin_protocol_expected_request_id(&app.protocol));
 }
 
-static void test_set_baudrate_validation_and_motors_off_requirement(void)
+static void test_get_status_cancels_unconfirmed_pending_baud_switch(void)
+{
+    fake_transport_t fake;
+    navmin_stm32_app_t app;
+    uint8_t payload[4];
+    uint8_t request[12];
+    size_t length;
+
+    init_app(&app, &fake);
+    fake.fail_next_tx = true;
+    write_u32_le(payload, UINT32_C(57600));
+    length = build_request(
+        request,
+        0U,
+        NAVMIN_COMMAND_SET_BAUDRATE,
+        payload,
+        (uint8_t)sizeof(payload));
+    feed_request(&app, request, length, 10U);
+    ASSERT_TRUE(app.pending_baudrate_valid);
+    ASSERT_EQ_U32(9600U, app.current_baudrate);
+
+    length = build_request(
+        request,
+        1U,
+        NAVMIN_COMMAND_GET_STATUS,
+        NULL,
+        0U);
+    feed_request(&app, request, length, 20U);
+
+    ASSERT_EQ_U32(2U, fake.tx_count);
+    ASSERT_EQ_U32(NAVMIN_MAX_RESPONSE_LENGTH, fake.tx_length[1]);
+    ASSERT_EQ_U32(NAVMIN_RESULT_OK, response_result(&fake, 1U));
+    ASSERT_EQ_U32(0U, fake.apply_count);
+    ASSERT_EQ_U32(9600U, app.current_baudrate);
+    ASSERT_TRUE(!app.pending_baudrate_valid);
+
+    write_u32_le(payload, UINT32_C(57600));
+    length = build_request(
+        request,
+        0U,
+        NAVMIN_COMMAND_SET_BAUDRATE,
+        payload,
+        (uint8_t)sizeof(payload));
+    feed_request(&app, request, length, 30U);
+    ASSERT_EQ_U32(3U, fake.tx_count);
+    ASSERT_EQ_U32(NAVMIN_RESULT_INVALID_REQUEST_ID, response_result(&fake, 2U));
+    ASSERT_EQ_U32(0U, fake.apply_count);
+    ASSERT_EQ_U32(9600U, app.current_baudrate);
+}
+
+static void test_set_baudrate_validation_and_stopped_requirement(void)
 {
     fake_transport_t fake;
     navmin_stm32_app_t app;
@@ -349,10 +400,79 @@ static void test_set_baudrate_validation_and_motors_off_requirement(void)
         payload,
         (uint8_t)sizeof(payload));
     feed_request(&app, request, length, 3U);
-    ASSERT_EQ_U32(NAVMIN_RESULT_INVALID_STATE, response_result(&fake, 2U));
+    ASSERT_EQ_U32(NAVMIN_RESULT_OK, response_result(&fake, 2U));
+    ASSERT_EQ_U32(1U, fake.apply_count);
+    ASSERT_EQ_U32(115200U, app.current_baudrate);
+    ASSERT_TRUE(!app.pending_baudrate_valid);
+}
+
+static void test_set_baudrate_rejects_active_motion(void)
+{
+    fake_transport_t fake;
+    navmin_stm32_app_t app;
+    uint8_t payload[4];
+    uint8_t request[12];
+    size_t length;
+
+    init_app(&app, &fake);
+    app.control.motors_on = true;
+    app.control.relative_target_present = true;
+    write_u32_le(payload, UINT32_C(115200));
+    length = build_request(
+        request,
+        0U,
+        NAVMIN_COMMAND_SET_BAUDRATE,
+        payload,
+        (uint8_t)sizeof(payload));
+    feed_request(&app, request, length, 1U);
+    ASSERT_EQ_U32(NAVMIN_RESULT_INVALID_STATE, response_result(&fake, 0U));
     ASSERT_EQ_U32(0U, fake.apply_count);
     ASSERT_EQ_U32(9600U, app.current_baudrate);
-    ASSERT_TRUE(!app.pending_baudrate_valid);
+
+    init_app(&app, &fake);
+    app.control.motors_on = true;
+    app.control.motion.x.current_velocity_q = 1;
+    write_u32_le(payload, UINT32_C(115200));
+    length = build_request(
+        request,
+        0U,
+        NAVMIN_COMMAND_SET_BAUDRATE,
+        payload,
+        (uint8_t)sizeof(payload));
+    feed_request(&app, request, length, 2U);
+    ASSERT_EQ_U32(NAVMIN_RESULT_INVALID_STATE, response_result(&fake, 0U));
+    ASSERT_EQ_U32(0U, fake.apply_count);
+    ASSERT_EQ_U32(9600U, app.current_baudrate);
+}
+
+static void test_get_status_reports_control_state(void)
+{
+    fake_transport_t fake;
+    navmin_stm32_app_t app;
+    uint8_t request[8];
+    size_t length;
+
+    init_app(&app, &fake);
+    app.control.configured = true;
+    app.control.motors_on = true;
+    app.control.relative_target_present = true;
+
+    length = build_request(
+        request,
+        0U,
+        NAVMIN_COMMAND_GET_STATUS,
+        NULL,
+        0U);
+    feed_request(&app, request, length, 10U);
+
+    ASSERT_EQ_U32(1U, fake.tx_count);
+    ASSERT_EQ_U32(NAVMIN_MAX_RESPONSE_LENGTH, fake.tx_length[0]);
+    ASSERT_EQ_U32(NAVMIN_RESULT_OK, response_result(&fake, 0U));
+    ASSERT_EQ_U32(
+        NAVMIN_STATUS_FLAG_MOTORS_ON |
+            NAVMIN_STATUS_FLAG_CONFIGURED |
+            NAVMIN_STATUS_FLAG_MOTION_ACTIVE,
+        fake.tx_bytes[0][7]);
 }
 
 static void test_repeating_current_baud_is_ok_without_reconfiguration(void)
@@ -385,9 +505,12 @@ int main(void)
     test_tx_failure_keeps_old_baud_until_cached_retry_is_transmitted();
     test_new_ordinary_transaction_cancels_unconfirmed_pending_baud_switch();
     test_new_emergency_cancels_unconfirmed_pending_baud_switch();
-    test_set_baudrate_validation_and_motors_off_requirement();
+    test_get_status_cancels_unconfirmed_pending_baud_switch();
+    test_set_baudrate_validation_and_stopped_requirement();
+    test_set_baudrate_rejects_active_motion();
+    test_get_status_reports_control_state();
     test_repeating_current_baud_is_ok_without_reconfiguration();
 
-    puts("navmin STM32 app host tests: PASS (6 cases)");
+    puts("navmin STM32 app host tests: PASS (9 cases)");
     return EXIT_SUCCESS;
 }

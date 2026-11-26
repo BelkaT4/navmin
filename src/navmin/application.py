@@ -7,7 +7,6 @@ import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from time import monotonic
 from types import MappingProxyType
 
 from navmin.calibration import (
@@ -31,8 +30,6 @@ from navmin.config.models import (
 from navmin.contracts import (
     CameraRole,
     ConfigUpdate,
-    MotorState,
-    TurretConnectionState,
     TurretState,
 )
 from navmin.core import DistanceMeasurementMode, Mediator
@@ -97,7 +94,6 @@ _STEREO_DISTANCE_COMPONENT = "Stereo Distance Worker"
 _STEREO_DIAGNOSTICS_COMPONENT = "Stereo Diagnostics Reporter"
 _TURRET_COMPONENT = "TurretWorker"
 _IMU_COMPONENT = "IMU Runtime"
-_TURRET_SAFETY_COMPONENT = "Turret safety shutdown"
 
 
 @dataclass(frozen=True)
@@ -825,10 +821,6 @@ class ApplicationRuntime:
                         failure or "unknown failure",
                     )
         self.mediator.invalidate_distance_computation()
-        if _TURRET_COMPONENT in self._active_components:
-            safety_failure = self._prepare_turret_for_shutdown(timeout)
-            if safety_failure is not None:
-                failures.append(safety_failure)
         failures.extend(self._stop_active(timeout))
         if self.stereo_pairer is not None:
             self.stereo_pairer.reset()
@@ -840,68 +832,6 @@ class ApplicationRuntime:
         if failures:
             raise ApplicationShutdownError(tuple(failures))
         LOGGER.info("Application runtime workers stopped")
-
-    def _prepare_turret_for_shutdown(
-        self,
-        timeout: float,
-    ) -> ApplicationShutdownFailure | None:
-        state = self.turret_worker.current_state
-        if state.connection_state is not TurretConnectionState.READY:
-            LOGGER.warning(
-                "Skipping Turret safety exchange because connection is %s",
-                state.connection_state.value,
-            )
-            return None
-        if state.motor_state is not MotorState.ON:
-            return None
-
-        if not self.turret_worker.stop_motion():
-            return ApplicationShutdownFailure(
-                _TURRET_SAFETY_COMPONENT,
-                RuntimeError("STOP_MOTION was rejected before shutdown"),
-            )
-        if not self.turret_worker.motor_off():
-            return ApplicationShutdownFailure(
-                _TURRET_SAFETY_COMPONENT,
-                RuntimeError("MOTOR_OFF was rejected before shutdown"),
-            )
-
-        deadline = monotonic() + timeout
-        snapshot = self.turret_worker.state_updates.snapshot()
-        while True:
-            current = snapshot.value
-            if current is not None and current.motor_state is MotorState.OFF:
-                return None
-            if (
-                current is not None
-                and current.connection_state is not TurretConnectionState.READY
-            ):
-                return ApplicationShutdownFailure(
-                    _TURRET_SAFETY_COMPONENT,
-                    RuntimeError(
-                        "Turret left READY before MOTOR_OFF was confirmed"
-                    ),
-                )
-            remaining = deadline - monotonic()
-            if remaining <= 0.0:
-                return ApplicationShutdownFailure(
-                    _TURRET_SAFETY_COMPONENT,
-                    RuntimeError(
-                        f"MOTOR_OFF was not confirmed within {timeout:.3f} seconds"
-                    ),
-                )
-            changed = self.turret_worker.state_updates.wait_for_revision(
-                snapshot.revision,
-                remaining,
-            )
-            if changed is None:
-                return ApplicationShutdownFailure(
-                    _TURRET_SAFETY_COMPONENT,
-                    RuntimeError(
-                        f"MOTOR_OFF was not confirmed within {timeout:.3f} seconds"
-                    ),
-                )
-            snapshot = changed
 
     def _stop_active(
         self,

@@ -8,10 +8,12 @@ import pytest
 from navmin.turret.protocol import (
     CommandCode,
     PayloadFormatError,
+    ProtocolRequest,
     ProtocolResponse,
     ResultCode,
     SetBaudratePayload,
     SetVelocityPayload,
+    TurretStatus,
     decode_request,
     encode_response,
 )
@@ -99,6 +101,51 @@ def test_request_id_starts_at_zero_and_advances_for_new_transactions() -> None:
 
     assert [request.request_id for request in transport.endpoint.request_history] == [0, 1]
     assert session.next_request_id == 2
+
+
+def test_get_status_uses_ordinary_session_and_returns_typed_snapshot() -> None:
+    endpoint = FakeStm32Endpoint(
+        configured=True,
+        motors_on=True,
+        motion_active=False,
+    )
+    session, transport = _session(FakeTransport(endpoint))
+
+    result = session.get_status()
+
+    assert result.response == ProtocolResponse(
+        0,
+        CommandCode.GET_STATUS,
+        ResultCode.OK,
+        status=TurretStatus(True, True, False),
+    )
+    assert transport.endpoint.request_history[-1] == ProtocolRequest(
+        0, CommandCode.GET_STATUS
+    )
+    assert session.next_request_id == 1
+
+
+def test_successful_exchange_idle_time_tracks_matching_uart_responses() -> None:
+    now = [10.0]
+    transport = FakeTransport(FakeStm32Endpoint())
+    transport.open()
+    session = TurretSession(
+        transport,
+        response_timeout_s=0.1,
+        max_retries=0,
+        inter_request_delay_s=0.0,
+        clock=lambda: now[0],
+        wait_hook=lambda _seconds: None,
+    )
+
+    assert session.last_successful_exchange_monotonic_s is None
+    assert session.successful_exchange_idle_seconds() is None
+
+    session.transact(CommandCode.PING)
+    assert session.last_successful_exchange_monotonic_s == 10.0
+
+    now[0] = 10.75
+    assert session.successful_exchange_idle_seconds() == pytest.approx(0.75)
 
 
 def test_request_id_wraps_from_65535_to_zero() -> None:

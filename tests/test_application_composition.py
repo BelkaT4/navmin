@@ -47,6 +47,7 @@ from navmin.contracts import (
     ConfigUpdate,
     DistanceSource,
     MotorState,
+    MoveRelativeCommand,
     PlatformMotionRate,
     TargetRef,
     TrackingError,
@@ -1254,7 +1255,7 @@ def test_shared_runtime_starts_and_exposes_complete_ui_dependency_surface() -> N
     assert not runtime.turret_worker.is_alive()
 
 
-def test_shutdown_stops_motion_and_confirms_motor_off_before_worker_shutdown(
+def test_shutdown_does_not_issue_turret_control_or_change_motor_power(
     monkeypatch,
 ) -> None:
     runtime, _sources, endpoint = _injected_runtime()
@@ -1272,7 +1273,9 @@ def test_shutdown_stops_motion_and_confirms_motor_off_before_worker_shutdown(
     motor_state_at_worker_shutdown: list[MotorState] = []
 
     def checking_shutdown(timeout: float) -> None:
-        motor_state_at_worker_shutdown.append(runtime.turret_worker.current_state.motor_state)
+        motor_state_at_worker_shutdown.append(
+            runtime.turret_worker.current_state.motor_state
+        )
         original_shutdown(timeout)
 
     monkeypatch.setattr(runtime.turret_worker, "shutdown", checking_shutdown)
@@ -1282,8 +1285,42 @@ def test_shutdown_stops_motion_and_confirms_motor_off_before_worker_shutdown(
     commands = [
         request.command for request in endpoint.executed_request_history[history_start:]
     ]
-    assert commands[:2] == [CommandCode.SET_VELOCITY, CommandCode.MOTOR_OFF]
-    assert motor_state_at_worker_shutdown == [MotorState.OFF]
+    assert CommandCode.SET_VELOCITY not in commands
+    assert CommandCode.EMERGENCY_STOP not in commands
+    assert CommandCode.MOTOR_OFF not in commands
+    assert CommandCode.MOTOR_ON not in commands
+    assert motor_state_at_worker_shutdown == [MotorState.ON]
+    assert endpoint.status.motors_on is True
+    assert not runtime.turret_worker.is_alive()
+
+
+def test_shutdown_does_not_interrupt_accepted_relative_move() -> None:
+    runtime, _sources, endpoint = _injected_runtime()
+    runtime.start()
+    _wait_until(
+        lambda: runtime.turret_worker.current_state.connection_state
+        is TurretConnectionState.READY
+    )
+    assert runtime.turret_worker.motor_on()
+    _wait_until(
+        lambda: runtime.turret_worker.current_state.motor_state is MotorState.ON
+    )
+
+    runtime.turret_worker.submit_move_relative(MoveRelativeCommand(1.0, 0.0))
+    _wait_until(lambda: endpoint.status.motion_active)
+
+    history_start = len(endpoint.executed_request_history)
+    runtime.shutdown(timeout=1.0)
+
+    commands = [
+        request.command for request in endpoint.executed_request_history[history_start:]
+    ]
+    assert CommandCode.SET_VELOCITY not in commands
+    assert CommandCode.EMERGENCY_STOP not in commands
+    assert CommandCode.MOTOR_OFF not in commands
+    assert CommandCode.MOTOR_ON not in commands
+    assert endpoint.status.motors_on is True
+    assert endpoint.status.motion_active is True
     assert not runtime.turret_worker.is_alive()
 
 

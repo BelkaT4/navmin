@@ -9,11 +9,14 @@ from enum import Enum
 from .protocol import (
     SUPPORTED_BAUDRATES,
     CommandCode,
+    MoveRelativePayload,
     ProtocolError,
     ProtocolRequest,
     ProtocolResponse,
     ResultCode,
     SetBaudratePayload,
+    SetVelocityPayload,
+    TurretStatus,
     decode_request,
     encode_response,
 )
@@ -56,6 +59,9 @@ class FakeStm32Endpoint:
         *,
         baudrate: int = 9600,
         initial_expected_request_id: int = 0,
+        configured: bool = False,
+        motors_on: bool = False,
+        motion_active: bool = False,
     ) -> None:
         if baudrate not in SUPPORTED_BAUDRATES:
             raise ValueError("baudrate must be a supported protocol baudrate")
@@ -73,6 +79,16 @@ class FakeStm32Endpoint:
         self._last_response_baudrate = baudrate
         self._expected_request_id = initial_expected_request_id
         self._last_signature: tuple[int, CommandCode, object | None] | None = None
+        for name, value in (
+            ("configured", configured),
+            ("motors_on", motors_on),
+            ("motion_active", motion_active),
+        ):
+            if not isinstance(value, bool):
+                raise TypeError(f"{name} must be a boolean")
+        self._configured = configured
+        self._motors_on = motors_on
+        self._motion_active = motion_active
         self._last_response: bytes | None = None
 
     def _on_executed_request(
@@ -95,6 +111,36 @@ class FakeStm32Endpoint:
     def expected_request_id(self) -> int:
         return self._expected_request_id
 
+    @property
+    def status(self) -> TurretStatus:
+        return TurretStatus(
+            motors_on=self._motors_on,
+            configured=self._configured,
+            motion_active=self._motion_active,
+        )
+
+    def set_status(
+        self,
+        *,
+        configured: bool | None = None,
+        motors_on: bool | None = None,
+        motion_active: bool | None = None,
+    ) -> None:
+        """Update simulated physical state without injecting a protocol request."""
+        for name, value in (
+            ("configured", configured),
+            ("motors_on", motors_on),
+            ("motion_active", motion_active),
+        ):
+            if value is not None and not isinstance(value, bool):
+                raise TypeError(f"{name} must be a boolean or None")
+        if configured is not None:
+            self._configured = configured
+        if motors_on is not None:
+            self._motors_on = motors_on
+        if motion_active is not None:
+            self._motion_active = motion_active
+
     def queue_response(self, spec: FakeResponseSpec) -> None:
         self._response_specs.append(spec)
 
@@ -111,6 +157,34 @@ class FakeStm32Endpoint:
                 result=ResultCode.INVALID_REQUEST_ID,
             )
         )
+
+    def _default_result(self, request: ProtocolRequest) -> ResultCode:
+        if request.command is CommandCode.SET_BAUDRATE and self._motion_active:
+            return ResultCode.INVALID_STATE
+        return ResultCode.OK
+
+    def _apply_successful_request(self, request: ProtocolRequest) -> None:
+        if request.command is CommandCode.SET_CONFIG:
+            self._configured = True
+        elif request.command is CommandCode.MOTOR_ON:
+            self._motors_on = True
+        elif request.command is CommandCode.MOTOR_OFF:
+            self._motors_on = False
+            self._motion_active = False
+        elif request.command is CommandCode.EMERGENCY_STOP:
+            self._motion_active = False
+        elif request.command is CommandCode.SET_VELOCITY:
+            payload = request.payload
+            if isinstance(payload, SetVelocityPayload):
+                self._motion_active = (
+                    payload.velocity_x_steps_s != 0 or payload.velocity_y_steps_s != 0
+                )
+        elif request.command is CommandCode.MOVE_RELATIVE:
+            payload = request.payload
+            if isinstance(payload, MoveRelativePayload):
+                self._motion_active = (
+                    payload.delta_x_steps != 0 or payload.delta_y_steps != 0
+                )
 
     def handle_request(self, raw_frame: bytes) -> bytes | None:
         raw = bytes(raw_frame)
@@ -144,18 +218,36 @@ class FakeStm32Endpoint:
         spec = (
             self._response_specs.popleft()
             if self._response_specs
-            else FakeResponseSpec()
+            else None
+        )
+        result = self._default_result(request) if spec is None else spec.result
+        response_command = (
+            request.command if spec is None or spec.command is None else spec.command
+        )
+        response_status = (
+            self.status
+            if response_command is CommandCode.GET_STATUS and result is ResultCode.OK
+            else None
         )
 
         response = ProtocolResponse(
             request_id=(
-                request.request_id if spec.request_id is None else spec.request_id
+                request.request_id
+                if spec is None or spec.request_id is None
+                else spec.request_id
             ),
-            command=request.command if spec.command is None else spec.command,
-            result=spec.result,
+            command=response_command,
+            result=result,
+            status=response_status,
         )
         canonical_response = encode_response(response)
         self._on_executed_request(request, response)
+        if (
+            response.request_id == request.request_id
+            and response.command is request.command
+            and response.result is ResultCode.OK
+        ):
+            self._apply_successful_request(request)
 
         self._expected_request_id = (request.request_id + 1) & 0xFFFF
         self._last_signature = signature
@@ -176,10 +268,10 @@ class FakeStm32Endpoint:
                 # only then does the endpoint move to the requested baud.
                 self._baudrate = payload.baudrate
 
-        if spec.raw_response is not None:
+        if spec is not None and spec.raw_response is not None:
             return bytes(spec.raw_response)
         raw_response = bytearray(canonical_response)
-        if spec.corrupt_crc:
+        if spec is not None and spec.corrupt_crc:
             raw_response[-1] ^= 0xFF
         return bytes(raw_response)
 

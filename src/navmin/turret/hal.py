@@ -30,6 +30,7 @@ from .protocol import (
     ResultCode,
     SetConfigPayload,
     SetVelocityPayload,
+    TurretStatus,
     require_int32,
     require_uint32,
 )
@@ -391,6 +392,25 @@ class TurretHal:
         self._drain_pending_config_if_idle()
         return result
 
+    def get_status(self) -> SessionResult:
+        """Read STM32 status and synchronize confirmed motor state on success."""
+        self._operation_active = True
+        try:
+            result = self._session.get_status()
+        finally:
+            self._operation_active = False
+        self._record_confirmed_emergency(result)
+        response = result.response
+        if (
+            response is not None
+            and response.result is ResultCode.OK
+            and isinstance(response.status, TurretStatus)
+        ):
+            self._motor_state = (
+                MotorState.ON if response.status.motors_on else MotorState.OFF
+            )
+        return result
+
     def motor_on(self) -> SessionResult:
         result = self._ordinary(CommandCode.MOTOR_ON)
         if self._response_ok(result):
@@ -426,8 +446,8 @@ class TurretHal:
     def stage_config_update(self, update: ConfigUpdate[TurretConfig]) -> bool:
         """Accept latest config without performing transport I/O.
 
-        Stage 3D uses this during recovery so the final SET_CONFIG is emitted
-        exactly once, after Emergency/MOTOR_OFF/baud recovery.
+        Recovery uses this so the final SET_CONFIG is emitted exactly once,
+        after Emergency/status/baud synchronization.
         """
         if not isinstance(update, ConfigUpdate):
             raise TypeError("update must be ConfigUpdate[TurretConfig]")

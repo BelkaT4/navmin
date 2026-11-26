@@ -13,12 +13,17 @@ extern "C" {
 #define NAVMIN_START_BYTE_1 UINT8_C(0x55)
 #define NAVMIN_MIN_REQUEST_LENGTH UINT8_C(8)
 #define NAVMIN_MIN_RESPONSE_LENGTH UINT8_C(9)
+#define NAVMIN_STATUS_RESPONSE_PAYLOAD_LENGTH UINT8_C(1)
+#define NAVMIN_MAX_RESPONSE_PAYLOAD_LENGTH NAVMIN_STATUS_RESPONSE_PAYLOAD_LENGTH
+#define NAVMIN_MAX_RESPONSE_LENGTH \
+    (NAVMIN_MIN_RESPONSE_LENGTH + NAVMIN_MAX_RESPONSE_PAYLOAD_LENGTH)
 #define NAVMIN_MAX_FRAME_LENGTH UINT16_C(255)
 #define NAVMIN_MAX_REQUEST_PAYLOAD_LENGTH UINT16_C(247)
 #define NAVMIN_RX_INTER_BYTE_TIMEOUT_MS UINT32_C(20)
 
 typedef enum {
     NAVMIN_COMMAND_PING = 0x02,
+    NAVMIN_COMMAND_GET_STATUS = 0x03,
     NAVMIN_COMMAND_SET_CONFIG = 0x10,
     NAVMIN_COMMAND_SET_BAUDRATE = 0x11,
     NAVMIN_COMMAND_MOVE_RELATIVE = 0x20,
@@ -40,7 +45,15 @@ typedef enum {
     NAVMIN_RESULT_INTERNAL_ERROR = 0x08,
 } navmin_result_code_t;
 
+#define NAVMIN_STATUS_FLAG_MOTORS_ON UINT8_C(0x01)
+#define NAVMIN_STATUS_FLAG_CONFIGURED UINT8_C(0x02)
+#define NAVMIN_STATUS_FLAG_MOTION_ACTIVE UINT8_C(0x04)
+
 typedef void (*navmin_emergency_stop_fn)(void *context);
+typedef navmin_result_code_t (*navmin_get_status_fn)(
+    void *context,
+    uint8_t *status_flags
+);
 typedef navmin_result_code_t (*navmin_execute_command_fn)(
     void *context,
     uint8_t command_code,
@@ -57,6 +70,7 @@ typedef void (*navmin_response_sink_fn)(
 typedef struct {
     void *context;
     navmin_emergency_stop_fn emergency_stop;
+    navmin_get_status_fn get_status;
     navmin_execute_command_fn execute_command;
 } navmin_protocol_executor_t;
 
@@ -73,7 +87,7 @@ typedef struct {
     uint8_t command_code;
     uint8_t payload_length;
     uint8_t payload[NAVMIN_MAX_REQUEST_PAYLOAD_LENGTH];
-    uint8_t response[NAVMIN_MIN_RESPONSE_LENGTH];
+    uint8_t response[NAVMIN_MAX_RESPONSE_LENGTH];
     uint8_t response_length;
 } navmin_retry_cache_t;
 

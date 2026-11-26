@@ -63,12 +63,12 @@
         "y-px": null
       },
       "stereo-left": {
-        "x-px": null,
-        "y-px": null
+        "x-px": 614,
+        "y-px": 567
       },
       "stereo-right": {
-        "x-px": null,
-        "y-px": null
+        "x-px": 345,
+        "y-px": 443
       }
     }
   },
@@ -89,7 +89,7 @@
     },
     "prediction": {
       "enabled": true,
-      "horizon-ms": 100,
+      "horizon-ms": 200,
       "max-angle-x-deg": 5.0,
       "max-angle-y-deg": 5.0
     },
