@@ -33,6 +33,7 @@ from navmin.contracts import (
     FrameTimestampSource,
     MotorState,
     MoveRelativeCommand,
+    OperatorMotionSample,
     PlatformMotionSnapshot,
     TargetAcquired,
     TargetAcquisitionFailed,
@@ -113,6 +114,8 @@ class TurretPort(Protocol):
     def submit_move_relative(self, command: MoveRelativeCommand) -> None: ...
 
     def submit_tracking_control(self, sample: TrackingControlSample) -> None: ...
+
+    def submit_operator_motion(self, sample: OperatorMotionSample) -> None: ...
 
     def continue_tracking_motion(self) -> None: ...
 
@@ -247,6 +250,7 @@ class Mediator:
             )
 
         self._turret = turret
+        self._operator_input_enabled = False
         self._target_controls = dict(target_controls)
         self._vision_processing_enabled = enabled
         self._camera_motion_control_roles = motion_roles
@@ -439,7 +443,7 @@ class Mediator:
             self._tracking_control_visualization = None
             self._tracking_target_hold_suppressed = True
             self._turret.invalidate_tracking_control()
-            self._turret.stop_motion()
+            self._stop_tracking_motion_if_unassisted()
         scale = self._tracking_focal_scale(camera)
         _LOGGER.info(
             "%s tracking HFOV updated nominal=%.6f effective=%.6f focal_scale=%.6f",
@@ -941,7 +945,7 @@ class Mediator:
         self._tracking_control_visualization = None
         self._turret.invalidate_tracking_control()
         if had_selected_target:
-            self._turret.stop_motion()
+            self._stop_tracking_motion_if_unassisted()
         self._target_controls[frame.camera].publish(request)
         self._emit_operator_action(
             "target_select",
@@ -1096,6 +1100,12 @@ class Mediator:
             else CameraRole.OVERVIEW
         )
         return self.select_main_camera(camera)
+
+    def submit_operator_motion(self, sample: OperatorMotionSample) -> None:
+        if not isinstance(sample, OperatorMotionSample):
+            raise TypeError("sample must be OperatorMotionSample")
+        self._operator_input_enabled = sample.enabled
+        self._turret.submit_operator_motion(sample)
 
     def request_control_mode(self, mode: TurretControlMode) -> bool:
         if not isinstance(mode, TurretControlMode):
@@ -1255,7 +1265,7 @@ class Mediator:
         self._tracking_estimator_reset_reason = "tracking_ended"
         self._tracking_control_visualization = None
         self._turret.invalidate_tracking_control()
-        self._turret.stop_motion()
+        self._stop_tracking_motion_if_unassisted()
         return True
 
     def _observe_camera_clock(self, frame: FramePacket) -> None:
@@ -1519,25 +1529,40 @@ class Mediator:
             return
         tracked = self._find_track(result, target.track_id)
         if tracked is None:
-            self._handle_tracking_target_missing()
+            self._handle_tracking_target_missing(result.frame)
             return
         missing_since_ns = self._tracking_target_missing_since_ns
         if missing_since_ns is not None:
             now_ns = self._clock_ns()
+            gap_ms = max(0, now_ns - missing_since_ns) / 1_000_000.0
             _LOGGER.info(
                 "Tracking target reacquired camera=%s generation=%d track_id=%d "
                 "gap_ms=%.3f timeout_ms=%d timeout_expired=%s",
                 target.camera.value,
                 target.generation,
                 target.track_id,
-                max(0, now_ns - missing_since_ns) / 1_000_000.0,
+                gap_ms,
                 self._aiming.config.target_lost_timeout_ms,
                 self._tracking_target_loss_timeout_expired,
+            )
+            emit_event(
+                _LOGGER,
+                "TRACKING_TARGET_STATE",
+                source_instance="core:tracking_target",
+                event_monotonic_ns=now_ns,
+                state="reacquired",
+                camera=target.camera.value,
+                generation=target.generation,
+                frame_id=result.frame.frame_id,
+                target_id=target.track_id,
+                gap_ms=gap_ms,
+                timeout_ms=self._aiming.config.target_lost_timeout_ms,
+                timeout_expired=self._tracking_target_loss_timeout_expired,
             )
         self._clear_tracking_target_loss_state()
         self._submit_tracking_control(result, tracked, target)
 
-    def _handle_tracking_target_missing(self) -> None:
+    def _handle_tracking_target_missing(self, frame: FramePacket) -> None:
         now_ns = self._clock_ns()
         timeout_ms = self._aiming.config.target_lost_timeout_ms
         if self._tracking_target_missing_since_ns is None:
@@ -1556,6 +1581,18 @@ class Mediator:
                     target.track_id,
                     timeout_ms,
                 )
+                emit_event(
+                    _LOGGER,
+                    "TRACKING_TARGET_STATE",
+                    source_instance="core:tracking_target",
+                    event_monotonic_ns=now_ns,
+                    state="temporarily_missing",
+                    camera=target.camera.value,
+                    generation=target.generation,
+                    frame_id=frame.frame_id,
+                    target_id=target.track_id,
+                    timeout_ms=timeout_ms,
+                )
 
         if self._tracking_target_hold_suppressed:
             return
@@ -1570,6 +1607,19 @@ class Mediator:
                         target.camera.value,
                         target.generation,
                         target.track_id,
+                    )
+                    emit_event(
+                        _LOGGER,
+                        "TRACKING_TARGET_STATE",
+                        source_instance="core:tracking_target",
+                        event_monotonic_ns=now_ns,
+                        state="lost",
+                        camera=target.camera.value,
+                        generation=target.generation,
+                        frame_id=frame.frame_id,
+                        target_id=target.track_id,
+                        elapsed_ms=0.0,
+                        timeout_ms=0,
                     )
             self._tracking_target_loss_timeout_expired = True
             self._turret.invalidate_tracking_control()
@@ -1588,17 +1638,31 @@ class Mediator:
         self._tracking_target_loss_timeout_expired = True
         target = self._selected_target
         if target is not None:
+            elapsed_ms = elapsed_ns / 1_000_000.0
             _LOGGER.info(
                 "Tracking target loss timeout expired camera=%s generation=%d "
                 "track_id=%d elapsed_ms=%.3f timeout_ms=%d",
                 target.camera.value,
                 target.generation,
                 target.track_id,
-                elapsed_ns / 1_000_000.0,
+                elapsed_ms,
                 timeout_ms,
             )
+            emit_event(
+                _LOGGER,
+                "TRACKING_TARGET_STATE",
+                source_instance="core:tracking_target",
+                event_monotonic_ns=now_ns,
+                state="lost",
+                camera=target.camera.value,
+                generation=target.generation,
+                frame_id=frame.frame_id,
+                target_id=target.track_id,
+                elapsed_ms=elapsed_ms,
+                timeout_ms=timeout_ms,
+            )
         self._turret.invalidate_tracking_control()
-        self._turret.stop_motion()
+        self._stop_tracking_motion_if_unassisted()
 
     def _clear_tracking_target_loss_state(self) -> None:
         self._tracking_target_missing_since_ns = None
@@ -1933,6 +1997,10 @@ class Mediator:
         self._tracking_control_visualization = None
         self._turret.invalidate_tracking_control()
         if stop_motion:
+            self._stop_tracking_motion_if_unassisted()
+
+    def _stop_tracking_motion_if_unassisted(self) -> None:
+        if not self._operator_input_enabled:
             self._turret.stop_motion()
 
     def _refresh_stereo_join_target(self) -> None:

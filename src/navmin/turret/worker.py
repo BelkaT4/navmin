@@ -18,6 +18,7 @@ from navmin.contracts import (
     ConfigUpdate,
     MotorState,
     MoveRelativeCommand,
+    OperatorMotionSample,
     PlatformMotionSnapshot,
     PlatformMotionSource,
     TrackingControlSample,
@@ -43,6 +44,7 @@ _LOGGER = logging.getLogger(__name__)
 _BACKOFF_SECONDS = (0.25, 0.5, 1.0, 2.0)
 _IDLE_WAIT_SECONDS = 0.01
 _STATUS_IDLE_INTERVAL_SECONDS = 1.0
+_OPERATOR_INPUT_STALE_SECONDS = 0.2
 _DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 2.0
 
 
@@ -164,6 +166,9 @@ class TurretWorker:
         self._connection_epoch = 0
 
         self._motion_inputs: InvalidatableLatest[MotionInput] = InvalidatableLatest()
+        self._operator_motion_inputs: InvalidatableLatest[OperatorMotionSample] = (
+            InvalidatableLatest()
+        )
         self._control_mailbox: deque[_ControlIntent] = deque()
         self._config_updates: LatestValue[ConfigUpdate[TurretConfig]] = LatestValue()
         self._config_updates.publish(ConfigUpdate(0, config))
@@ -179,6 +184,10 @@ class TurretWorker:
         self._video_latency_calibration_requested = False
         self._video_latency_calibration_active = False
         self._last_motion_revision = 0
+        self._last_operator_motion_revision = 0
+        self._last_operator_input_publish_ns: int | None = None
+        self._operator_input_processed_enabled = False
+        self._operator_input_stale_latched = False
         self._last_config_revision = 0
         self._last_tracking_config_slot_revision = 0
         self._tracking_control_config_revision = 0
@@ -253,6 +262,16 @@ class TurretWorker:
         with self._normal_ingress_lock:
             if self._normal_ingress_open:
                 self._motion_inputs.publish(command)
+
+    def submit_operator_motion(self, sample: OperatorMotionSample) -> None:
+        if not isinstance(sample, OperatorMotionSample):
+            raise TypeError("sample must be OperatorMotionSample")
+        # Operator input is current state, not a discrete motion command. Keep the
+        # newest sample even while normal ingress is temporarily owned by recovery
+        # or calibration; it is not acted on until ingress reopens.
+        with self._normal_ingress_lock:
+            self._last_operator_input_publish_ns = time.monotonic_ns()
+            self._operator_motion_inputs.publish(sample)
 
     def submit_tracking_control(self, sample: TrackingControlSample) -> None:
         if not isinstance(sample, TrackingControlSample):
@@ -330,6 +349,10 @@ class TurretWorker:
             self._normal_ingress_open = False
             self._motion_inputs.invalidate()
             self._last_motion_revision = self._motion_inputs.snapshot().revision
+            self._operator_motion_inputs.invalidate()
+            self._last_operator_motion_revision = (
+                self._operator_motion_inputs.snapshot().revision
+            )
             self._control_mailbox.clear()
             self._calibration_mailbox.append(
                 _CalibrationIntent(_CalibrationKind.BEGIN)
@@ -680,10 +703,11 @@ class TurretWorker:
             self._handle_control(control_intent)
             return True
 
-        motion_snapshot = self._motion_inputs.snapshot()
-        if motion_snapshot.revision > self._last_motion_revision:
-            self._last_motion_revision = motion_snapshot.revision
-            self._handle_motion(motion_snapshot.revision, motion_snapshot.value)
+        with self._normal_ingress_lock:
+            normal_ingress_open = self._normal_ingress_open
+        if normal_ingress_open and self._expire_operator_input_if_stale():
+            return True
+        if normal_ingress_open and self._process_motion_inputs():
             return True
 
         if self._status_poll_due():
@@ -809,22 +833,87 @@ class TurretWorker:
             self._handle_session_result(result)
         self._publish_state(TurretConnectionState.READY)
 
-    def _handle_motion(self, revision: int, motion: MotionInput | None) -> None:
+    def _process_motion_inputs(self) -> bool:
+        operator_snapshot = self._operator_motion_inputs.snapshot()
+        motion_snapshot = self._motion_inputs.snapshot()
+        operator_due = (
+            operator_snapshot.revision > self._last_operator_motion_revision
+        )
+        motion_due = motion_snapshot.revision > self._last_motion_revision
+        if not operator_due and not motion_due:
+            return False
+
         controller = self._controller_required()
+        motion = motion_snapshot.value
+
+        # A relative click is a discrete command. Apply it first so an active
+        # manual velocity from the same scheduling turn can safely override it.
+        # Tracking is the opposite: refresh operator state first so the newest
+        # trim/full mode participates in the new automatic control decision.
+        if motion_due and isinstance(motion, MoveRelativeCommand):
+            self._last_motion_revision = motion_snapshot.revision
+            self._apply_motion_input(controller, motion_snapshot.revision, motion)
+            if operator_due:
+                self._last_operator_motion_revision = operator_snapshot.revision
+                if operator_snapshot.value is not None:
+                    sample = operator_snapshot.value
+                    controller.submit_operator_motion(sample)
+                    self._operator_input_processed_enabled = sample.enabled
+                    self._operator_input_stale_latched = not sample.enabled
+        else:
+            if operator_due:
+                self._last_operator_motion_revision = operator_snapshot.revision
+                if operator_snapshot.value is not None:
+                    sample = operator_snapshot.value
+                    controller.submit_operator_motion(sample)
+                    self._operator_input_processed_enabled = sample.enabled
+                    self._operator_input_stale_latched = not sample.enabled
+            if motion_due:
+                self._last_motion_revision = motion_snapshot.revision
+                self._apply_motion_input(controller, motion_snapshot.revision, motion)
+
+        result = controller.flush_pending_motion()
+        if result is not None:
+            self._handle_session_result(result)
+        self._publish_state(TurretConnectionState.READY)
+        return result is not None
+
+    @staticmethod
+    def _apply_motion_input(
+        controller: TurretController, revision: int, motion: MotionInput | None
+    ) -> None:
         if motion is None:
             if controller.control_mode is TurretControlMode.TRACKING:
                 controller.invalidate_tracking_control(revision)
-            return
-        if isinstance(motion, MoveRelativeCommand):
+        elif isinstance(motion, MoveRelativeCommand):
             controller.submit_move_relative(motion)
         elif isinstance(motion, TrackingControlSample):
             controller.submit_tracking_control(revision, motion)
         else:
             controller.continue_tracking_motion(revision)
+
+    def _expire_operator_input_if_stale(self) -> bool:
+        if (
+            not self._operator_input_processed_enabled
+            or self._operator_input_stale_latched
+        ):
+            return False
+        with self._normal_ingress_lock:
+            published_ns = self._last_operator_input_publish_ns
+        if published_ns is None:
+            return False
+        now_ns = time.monotonic_ns()
+        if now_ns - published_ns < int(_OPERATOR_INPUT_STALE_SECONDS * 1_000_000_000):
+            return False
+
+        self._operator_input_stale_latched = True
+        controller = self._controller_required()
+        controller.mark_operator_input_stale(now_ns)
         result = controller.flush_pending_motion()
         if result is not None:
             self._handle_session_result(result)
         self._publish_state(TurretConnectionState.READY)
+        return result is not None
 
     def _service_emergency(self) -> None:
         response = self._controller_required().emergency_stop()
@@ -952,6 +1041,10 @@ class TurretWorker:
             self._normal_ingress_open = False
             self._motion_inputs.invalidate()
             self._last_motion_revision = self._motion_inputs.snapshot().revision
+            self._operator_motion_inputs.invalidate()
+            self._last_operator_motion_revision = (
+                self._operator_motion_inputs.snapshot().revision
+            )
             self._control_mailbox.clear()
             self._calibration_mailbox.clear()
             self._video_latency_calibration_requested = False

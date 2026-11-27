@@ -1,4 +1,4 @@
-"""Strict parser and serializer for NavMin config schema v8."""
+"""Strict parser and serializer for NavMin config schema v9."""
 
 from __future__ import annotations
 
@@ -17,11 +17,22 @@ from .models import (
     AimPointsConfig,
     AppConfig,
     AxesConfig,
+    AxisDirection,
     AxisMechanicsConfig,
     CameraConfig,
     CamerasConfig,
     FeedForwardConfig,
+    HatDirection,
     ImuConfig,
+    InputActionBindingsConfig,
+    InputBindingConfig,
+    InputBindingsConfig,
+    JoystickAxisBindingConfig,
+    JoystickButtonBindingConfig,
+    JoystickHatBindingConfig,
+    KeyboardKeyBindingConfig,
+    MouseButtonBindingConfig,
+    OperatorInputConfig,
     OverviewCameraConfig,
     PidControllerConfig,
     PlatformMotionConfig,
@@ -46,10 +57,11 @@ from .models import (
     Vt11UiConfig,
 )
 
-SUPPORTED_SCHEMA_VERSION = 8
-PREVIOUS_MIGRATABLE_SCHEMA_VERSION = 7
-MIGRATABLE_SCHEMA_VERSION = 6
-LEGACY_MIGRATABLE_SCHEMA_VERSION = 5
+SUPPORTED_SCHEMA_VERSION = 9
+SCHEMA_V8 = 8
+SCHEMA_V7 = 7
+SCHEMA_V6 = 6
+SCHEMA_V5 = 5
 EARLIEST_MIGRATABLE_SCHEMA_VERSION = 4
 SUPPORTED_BAUDRATES = frozenset({9600, 19200, 38400, 57600, 115200})
 
@@ -901,11 +913,179 @@ def _parse_recording(value: Any) -> RecordingConfig:
         directory=_nonempty_string(obj["directory"], f"{path}.directory")
     )
 
+_MOUSE_BUTTONS = {"left", "right", "middle", "back", "forward"}
+
+
+def _parse_input_binding(value: Any, path: str) -> InputBindingConfig | None:
+    if value is None:
+        return None
+    obj = _object(value, path)
+    if "type" not in obj:
+        _validation(f"{path}.type", "missing required field")
+    binding_type = _enum_string(
+        obj["type"],
+        f"{path}.type",
+        {
+            "keyboard-key",
+            "mouse-button",
+            "joystick-button",
+            "joystick-axis",
+            "joystick-hat",
+        },
+    )
+    if binding_type == "keyboard-key":
+        typed = _fields(obj, path, required={"type", "key"})
+        return KeyboardKeyBindingConfig(
+            key=_nonempty_string(typed["key"], f"{path}.key")
+        )
+    if binding_type == "mouse-button":
+        typed = _fields(obj, path, required={"type", "button"})
+        button = _enum_string(
+            typed["button"], f"{path}.button", _MOUSE_BUTTONS
+        )
+        return MouseButtonBindingConfig(button=button)
+
+    common = {"type", "device-guid", "device-name"}
+    if binding_type == "joystick-button":
+        typed = _fields(obj, path, required=common | {"button"})
+        return JoystickButtonBindingConfig(
+            device_guid=_nonempty_string(
+                typed["device-guid"], f"{path}.device-guid"
+            ),
+            device_name=_nonempty_string(
+                typed["device-name"], f"{path}.device-name"
+            ),
+            button=_int(typed["button"], f"{path}.button", minimum=0),
+        )
+    if binding_type == "joystick-axis":
+        typed = _fields(obj, path, required=common | {"axis", "direction"})
+        direction = AxisDirection(
+            _enum_string(
+                typed["direction"],
+                f"{path}.direction",
+                {item.value for item in AxisDirection},
+            )
+        )
+        return JoystickAxisBindingConfig(
+            device_guid=_nonempty_string(
+                typed["device-guid"], f"{path}.device-guid"
+            ),
+            device_name=_nonempty_string(
+                typed["device-name"], f"{path}.device-name"
+            ),
+            axis=_int(typed["axis"], f"{path}.axis", minimum=0),
+            direction=direction,
+        )
+
+    typed = _fields(obj, path, required=common | {"hat", "direction"})
+    direction = HatDirection(
+        _enum_string(
+            typed["direction"],
+            f"{path}.direction",
+            {item.value for item in HatDirection},
+        )
+    )
+    return JoystickHatBindingConfig(
+        device_guid=_nonempty_string(typed["device-guid"], f"{path}.device-guid"),
+        device_name=_nonempty_string(typed["device-name"], f"{path}.device-name"),
+        hat=_int(typed["hat"], f"{path}.hat", minimum=0),
+        direction=direction,
+    )
+
+
+def _parse_action_bindings(value: Any, path: str) -> InputActionBindingsConfig:
+    obj = _fields(value, path, required={"binding-1", "binding-2"})
+    return InputActionBindingsConfig(
+        binding_1=_parse_input_binding(obj["binding-1"], f"{path}.binding-1"),
+        binding_2=_parse_input_binding(obj["binding-2"], f"{path}.binding-2"),
+    )
+
+
+def _parse_input_config(value: Any) -> OperatorInputConfig:
+    path = "ui.input"
+    obj = _fields(
+        value,
+        path,
+        required={
+            "enabled",
+            "deadzone",
+            "full-max-speed-x-deg-s",
+            "full-max-speed-y-deg-s",
+            "trim-max-speed-x-deg-s",
+            "trim-max-speed-y-deg-s",
+            "bindings",
+        },
+    )
+    deadzone = _number(obj["deadzone"], f"{path}.deadzone", minimum=0)
+    if deadzone >= 1:
+        _validation(f"{path}.deadzone", "must be < 1")
+    bindings_path = f"{path}.bindings"
+    bindings_obj = _fields(
+        obj["bindings"],
+        bindings_path,
+        required={
+            "left",
+            "right",
+            "up",
+            "down",
+            "toggle-control-mode",
+            "crosshair-action",
+        },
+    )
+    return OperatorInputConfig(
+        enabled=_bool(obj["enabled"], f"{path}.enabled"),
+        deadzone=deadzone,
+        full_max_speed_x_deg_s=_number(
+            obj["full-max-speed-x-deg-s"],
+            f"{path}.full-max-speed-x-deg-s",
+            strictly_positive=True,
+        ),
+        full_max_speed_y_deg_s=_number(
+            obj["full-max-speed-y-deg-s"],
+            f"{path}.full-max-speed-y-deg-s",
+            strictly_positive=True,
+        ),
+        trim_max_speed_x_deg_s=_number(
+            obj["trim-max-speed-x-deg-s"],
+            f"{path}.trim-max-speed-x-deg-s",
+            strictly_positive=True,
+        ),
+        trim_max_speed_y_deg_s=_number(
+            obj["trim-max-speed-y-deg-s"],
+            f"{path}.trim-max-speed-y-deg-s",
+            strictly_positive=True,
+        ),
+        bindings=InputBindingsConfig(
+            left=_parse_action_bindings(
+                bindings_obj["left"], f"{bindings_path}.left"
+            ),
+            right=_parse_action_bindings(
+                bindings_obj["right"], f"{bindings_path}.right"
+            ),
+            up=_parse_action_bindings(
+                bindings_obj["up"], f"{bindings_path}.up"
+            ),
+            down=_parse_action_bindings(
+                bindings_obj["down"], f"{bindings_path}.down"
+            ),
+            toggle_control_mode=_parse_action_bindings(
+                bindings_obj["toggle-control-mode"],
+                f"{bindings_path}.toggle-control-mode",
+            ),
+            crosshair_action=_parse_action_bindings(
+                bindings_obj["crosshair-action"],
+                f"{bindings_path}.crosshair-action",
+            ),
+        ),
+    )
+
+
 def _parse_ui(
     value: Any,
     *,
     allow_missing_show_right: bool = False,
     allow_missing_vt11: bool = False,
+    allow_missing_input: bool = False,
 ) -> UiConfig:
     path = "ui"
     required = {"default-camera", "show-fps", "show-stereo-right-diagnostics"}
@@ -918,6 +1098,10 @@ def _parse_ui(
         optional.add("vt11")
     else:
         required.add("vt11")
+    if allow_missing_input:
+        optional.add("input")
+    else:
+        required.add("input")
     obj = _fields(value, path, required=required, optional=optional)
     default_camera = _enum_string(
         obj["default-camera"],
@@ -980,15 +1164,20 @@ def _parse_ui(
             )
         ),
         vt11=vt11,
+        input=(
+            OperatorInputConfig()
+            if "input" not in obj
+            else _parse_input_config(obj["input"])
+        ),
     )
 
 
 def parse_config(data: Any) -> AppConfig:
-    """Validate JSON and return the current schema-v8 snapshot.
+    """Validate JSON and return the current schema-v9 snapshot.
 
-    Schemas v4-v7 are migrated in memory. Schema v8 adds persisted VT11
-    operator preferences under ``ui.vt11`` while keeping existing files
-    loadable.
+    Schemas v4-v8 are migrated in memory. Schema v9 adds persisted operator
+    input preferences under ``ui.input``. Migrated v8 and older configurations
+    keep the new feature disabled by default.
     """
     raw = _object(data, "")
     if "schema-version" not in raw:
@@ -1015,7 +1204,7 @@ def parse_config(data: Any) -> AppConfig:
             show_control_prediction=False,
         )
         recording = RecordingConfig(directory="recordings")
-    elif schema_version == LEGACY_MIGRATABLE_SCHEMA_VERSION:
+    elif schema_version == SCHEMA_V5:
         obj = _fields(
             raw,
             "",
@@ -1035,8 +1224,9 @@ def parse_config(data: Any) -> AppConfig:
         )
         recording = RecordingConfig(directory="recordings")
     elif schema_version in {
-        MIGRATABLE_SCHEMA_VERSION,
-        PREVIOUS_MIGRATABLE_SCHEMA_VERSION,
+        SCHEMA_V6,
+        SCHEMA_V7,
+        SCHEMA_V8,
         SUPPORTED_SCHEMA_VERSION,
     }:
         obj = _fields(
@@ -1061,8 +1251,9 @@ def parse_config(data: Any) -> AppConfig:
     else:
         raise UnsupportedConfigSchemaError(schema_version)
 
-    legacy_v7_fields = schema_version < PREVIOUS_MIGRATABLE_SCHEMA_VERSION
-    legacy_v8_ui = schema_version < SUPPORTED_SCHEMA_VERSION
+    legacy_v7_fields = schema_version < SCHEMA_V7
+    legacy_v8_ui = schema_version < SCHEMA_V8
+    legacy_v9_input = schema_version < SUPPORTED_SCHEMA_VERSION
     return AppConfig(
         schema_version=SUPPORTED_SCHEMA_VERSION,
         vision=_parse_vision(
@@ -1080,6 +1271,7 @@ def parse_config(data: Any) -> AppConfig:
             obj["ui"],
             allow_missing_show_right=legacy_v7_fields,
             allow_missing_vt11=legacy_v8_ui,
+            allow_missing_input=legacy_v9_input,
         ),
     )
 
@@ -1172,8 +1364,69 @@ def _pid_controller_to_mapping(config: PidControllerConfig) -> dict[str, Any]:
     return result
 
 
+def _input_binding_to_mapping(
+    binding: InputBindingConfig | None,
+) -> dict[str, Any] | None:
+    if binding is None:
+        return None
+    if isinstance(binding, KeyboardKeyBindingConfig):
+        return {"type": binding.kind.value, "key": binding.key}
+    if isinstance(binding, MouseButtonBindingConfig):
+        return {"type": binding.kind.value, "button": binding.button}
+    common = {
+        "type": binding.kind.value,
+        "device-guid": binding.device_guid,
+        "device-name": binding.device_name,
+    }
+    if isinstance(binding, JoystickButtonBindingConfig):
+        return {**common, "button": binding.button}
+    if isinstance(binding, JoystickAxisBindingConfig):
+        return {
+            **common,
+            "axis": binding.axis,
+            "direction": binding.direction.value,
+        }
+    if isinstance(binding, JoystickHatBindingConfig):
+        return {
+            **common,
+            "hat": binding.hat,
+            "direction": binding.direction.value,
+        }
+    raise TypeError(f"unsupported input binding type: {type(binding).__name__}")
+
+
+def _action_bindings_to_mapping(config: InputActionBindingsConfig) -> dict[str, Any]:
+    return {
+        "binding-1": _input_binding_to_mapping(config.binding_1),
+        "binding-2": _input_binding_to_mapping(config.binding_2),
+    }
+
+
+def _input_config_to_mapping(config: OperatorInputConfig) -> dict[str, Any]:
+    return {
+        "enabled": config.enabled,
+        "deadzone": config.deadzone,
+        "full-max-speed-x-deg-s": config.full_max_speed_x_deg_s,
+        "full-max-speed-y-deg-s": config.full_max_speed_y_deg_s,
+        "trim-max-speed-x-deg-s": config.trim_max_speed_x_deg_s,
+        "trim-max-speed-y-deg-s": config.trim_max_speed_y_deg_s,
+        "bindings": {
+            "left": _action_bindings_to_mapping(config.bindings.left),
+            "right": _action_bindings_to_mapping(config.bindings.right),
+            "up": _action_bindings_to_mapping(config.bindings.up),
+            "down": _action_bindings_to_mapping(config.bindings.down),
+            "toggle-control-mode": _action_bindings_to_mapping(
+                config.bindings.toggle_control_mode
+            ),
+            "crosshair-action": _action_bindings_to_mapping(
+                config.bindings.crosshair_action
+            ),
+        },
+    }
+
+
 def config_to_mapping(config: AppConfig) -> dict[str, Any]:
-    """Convert a typed schema-v8 snapshot to its persisted JSON structure."""
+    """Convert a typed schema-v9 snapshot to its persisted JSON structure."""
     return {
         "schema-version": SUPPORTED_SCHEMA_VERSION,
         "vision": {
@@ -1319,6 +1572,7 @@ def config_to_mapping(config: AppConfig) -> dict[str, Any]:
                     config.ui.vt11.candidate_click_tolerance_px
                 ),
             },
+            "input": _input_config_to_mapping(config.ui.input),
         },
     }
 

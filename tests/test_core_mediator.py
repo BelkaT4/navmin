@@ -27,6 +27,8 @@ from navmin.contracts import (
     FrameTimestampSource,
     MotorState,
     MoveRelativeCommand,
+    OperatorControlMode,
+    OperatorMotionSample,
     PlatformMotionAnchor,
     PlatformMotionSnapshot,
     PlatformMotionSource,
@@ -79,6 +81,7 @@ class _FakeTurret:
         self._state = state or _turret_state()
         self.relative_commands: list[MoveRelativeCommand] = []
         self.tracking_controls: list[TrackingControlSample] = []
+        self.operator_motions: list[OperatorMotionSample] = []
         self.continue_tracking_requests = 0
         self.invalidations = 0
         self.mode_requests: list[TurretControlMode] = []
@@ -112,6 +115,9 @@ class _FakeTurret:
 
     def submit_tracking_control(self, sample: TrackingControlSample) -> None:
         self.tracking_controls.append(sample)
+
+    def submit_operator_motion(self, sample: OperatorMotionSample) -> None:
+        self.operator_motions.append(sample)
 
     def continue_tracking_motion(self) -> None:
         self.continue_tracking_requests += 1
@@ -1762,6 +1768,53 @@ def test_temporary_track_miss_starts_grace_and_reacquisition_resumes(
     assert "timeout_expired=False" in reacquired
 
 
+def test_tracking_target_state_structured_events_cover_missing_loss_and_reacquire(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[dict[str, object]] = []
+
+    def capture_event(_logger, event_name: str, **fields: object) -> None:
+        if event_name == "TRACKING_TARGET_STATE":
+            events.append(fields)
+
+    monkeypatch.setattr("navmin.core.mediator.emit_event", capture_event)
+    clock = _FakeClock(30_000_000_000)
+    mediator, _turret, _controls_value = _mediator(
+        mode=TurretControlMode.TRACKING,
+        clock_ns=clock,
+        target_lost_timeout_ms=500,
+    )
+    initial = _accept_main(mediator)
+    request = _request(mediator, initial)
+    assert mediator.accept_target_lifecycle_event(_acquired(request))
+
+    assert mediator.accept_vision_result(
+        _result(CameraRole.OVERVIEW, 1, frame_id=5, track_ids=())
+    )
+    clock.advance_ms(500)
+    assert mediator.accept_vision_result(
+        _result(CameraRole.OVERVIEW, 1, frame_id=6, track_ids=())
+    )
+    clock.advance_ms(20)
+    assert mediator.accept_vision_result(
+        _result(CameraRole.OVERVIEW, 1, frame_id=7)
+    )
+
+    assert [event["state"] for event in events] == [
+        "temporarily_missing",
+        "lost",
+        "reacquired",
+    ]
+    assert [event["frame_id"] for event in events] == [5, 6, 7]
+    assert all(event["camera"] == CameraRole.OVERVIEW.value for event in events)
+    assert all(event["generation"] == 1 for event in events)
+    assert all(event["target_id"] == 7 for event in events)
+    assert events[0]["event_monotonic_ns"] == 30_000_000_000
+    assert events[1]["event_monotonic_ns"] == 30_500_000_000
+    assert events[2]["event_monotonic_ns"] == 30_520_000_000
+    assert events[2]["timeout_expired"] is True
+
+
 def test_target_loss_grace_expires_once_and_keeps_target_for_late_reacquisition(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -3054,3 +3107,66 @@ def test_stereo_right_target_loss_timeout_keeps_target_for_late_reacquisition() 
     assert len(turret.tracking_controls) == tracking_before + 1
     assert turret.tracking_controls[-1].target == selected
     assert turret.tracking_controls[-1].observation_timestamp_ns == 4_000_000_000
+
+
+def test_operator_motion_is_forwarded_to_turret_port() -> None:
+    mediator, turret, _controls = _mediator(mode=TurretControlMode.RELATIVE)
+    sample = OperatorMotionSample(
+        enabled=True,
+        mode=OperatorControlMode.FULL,
+        velocity_x_deg_s=12.0,
+        velocity_y_deg_s=-3.0,
+        timestamp_ns=123,
+    )
+
+    mediator.submit_operator_motion(sample)
+
+    assert turret.operator_motions == [sample]
+
+
+def test_target_loss_timeout_preserves_manual_motion_when_operator_input_enabled() -> None:
+    clock = _FakeClock(40_000_000_000)
+    mediator, turret, _controls = _mediator(
+        mode=TurretControlMode.TRACKING,
+        clock_ns=clock,
+        target_lost_timeout_ms=500,
+    )
+    mediator.submit_operator_motion(
+        OperatorMotionSample(True, OperatorControlMode.TRIM, 0.0, 0.0, 1)
+    )
+    initial = _accept_main(mediator)
+    request = _request(mediator, initial)
+    assert mediator.accept_target_lifecycle_event(_acquired(request))
+    before_invalidations = turret.invalidations
+
+    assert mediator.accept_vision_result(
+        _result(CameraRole.OVERVIEW, 1, frame_id=5, track_ids=())
+    )
+    clock.advance_ms(500)
+    assert mediator.accept_vision_result(
+        _result(CameraRole.OVERVIEW, 1, frame_id=6, track_ids=())
+    )
+
+    assert turret.invalidations == before_invalidations + 1
+    assert turret.stop_requests == 0
+
+
+def test_tracking_ended_preserves_manual_motion_when_operator_input_enabled() -> None:
+    mediator, turret, _controls = _mediator(mode=TurretControlMode.TRACKING)
+    mediator.submit_operator_motion(
+        OperatorMotionSample(True, OperatorControlMode.TRIM, 0.0, 0.0, 1)
+    )
+    initial = _accept_main(mediator)
+    request = _request(mediator, initial)
+    acquired = _acquired(request)
+    assert mediator.accept_target_lifecycle_event(acquired)
+
+    event = TargetTrackingEnded(
+        acquired.target,
+        TargetTrackingEndReason.LOST_UNRECOVERED,
+        initial.frame.frame_id,
+        initial.frame.receive_timestamp_ns,
+    )
+    assert mediator.accept_target_lifecycle_event(event)
+    assert turret.invalidations >= 1
+    assert turret.stop_requests == 0

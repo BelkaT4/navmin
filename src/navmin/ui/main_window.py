@@ -28,6 +28,8 @@ from navmin.concurrency import LatestValue
 from navmin.config.models import (
     AimingConfig,
     AimPointConfig,
+    InputBindingConfig,
+    OperatorInputConfig,
     PidControllerConfig,
     Stm32Config,
     TrackingControlConfig,
@@ -41,6 +43,8 @@ from navmin.contracts import (
     CameraStatus,
     DistanceSource,
     MotorState,
+    OperatorControlMode,
+    OperatorMotionSample,
     TargetCandidateSet,
     TargetRef,
     TurretControlMode,
@@ -52,6 +56,7 @@ from navmin.core import (
     Mediator,
     TrackingControlVisualization,
 )
+from navmin.diagnostic_logging import emit_event
 from navmin.diagnostics.live_video_latency_calibration import (
     LiveVideoLatencyCalibrationState,
 )
@@ -73,6 +78,7 @@ from navmin.vision.processor import VisionProcessorSelection, VisionTrackingDiag
 
 from .bridge import CameraUiBinding, UiStatePump
 from .imu_window import ImuWindow
+from .input_runtime import OperatorInputRuntime, OperatorInputSnapshot
 from .motion_calibration_window import MotionCalibrationWindow
 from .operator_window import OperatorWindow
 from .video_latency_calibration_window import VideoLatencyCalibrationWindow
@@ -84,6 +90,7 @@ from .video_view import (
 )
 
 LOGGER = logging.getLogger(__name__)
+_OPERATOR_MOTION_SUBMIT_INTERVAL_NS = 50_000_000
 
 _REQUIRED_CAMERAS = (CameraRole.OVERVIEW, CameraRole.STEREO_LEFT)
 _DISPLAY_CAMERA_ORDER = (*_REQUIRED_CAMERAS, CameraRole.STEREO_RIGHT)
@@ -232,6 +239,11 @@ class MainWindow(QMainWindow):
                 show_stereo_right_camera=True,
             )
         self._ui_config = ui_config
+        self._operator_control_mode = OperatorControlMode.TRIM
+        self._last_operator_motion_submit_ns: int | None = None
+        self._last_operator_motion_sample: OperatorMotionSample | None = None
+        self._last_operator_joysticks: tuple[tuple[str, str], ...] = ()
+        self._last_operator_joystick_backend_ok: bool | None = None
         self._persist_ui_config = persist_ui_config
         self._apply_vt11_ui_config = apply_vt11_ui_config
         self._show_stereo_right_camera = bool(
@@ -324,6 +336,9 @@ class MainWindow(QMainWindow):
         self.connection_label = QLabel()
         self.connection_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.connection_label.setFixedSize(170, 40)
+        self.operator_control_label = QLabel()
+        self.operator_control_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.operator_control_label.setFixedSize(185, 40)
 
         self.distance_panel = QWidget()
         self.distance_panel.setFixedSize(325, 48)
@@ -426,6 +441,7 @@ class MainWindow(QMainWindow):
         bar_layout.addWidget(self.mode_button)
         bar_layout.addWidget(self.motor_button)
         bar_layout.addWidget(self.connection_label)
+        bar_layout.addWidget(self.operator_control_label)
         bar_layout.addWidget(self.now_label)
         bar_layout.addWidget(self.distance_panel)
         bar_layout.addWidget(self.horizon_panel)
@@ -509,6 +525,9 @@ class MainWindow(QMainWindow):
             on_tracking_visualization_changed=self._set_tracking_visualization,
             vt11_ui_config=self._ui_config.vt11,
             on_vt11_ui_config_changed=self._set_vt11_ui_config,
+            operator_input_config=self._ui_config.input,
+            on_operator_input_config_changed=self._set_operator_input_config,
+            on_capture_input_binding=self._start_input_binding_capture,
             use_camera_time_for_tracking=mediator.use_camera_time_for_tracking,
             on_use_camera_time_for_tracking_changed=(
                 mediator.set_use_camera_time_for_tracking
@@ -527,6 +546,14 @@ class MainWindow(QMainWindow):
                 else None
             ),
         )
+
+        self.operator_input_runtime = OperatorInputRuntime(
+            config=self._ui_config.input,
+            on_snapshot=self._handle_operator_input_snapshot,
+            parent=self,
+            start_timer=start_timer,
+        )
+        self._refresh_operator_control_label()
 
         self.state_pump = UiStatePump(
             mediator=mediator,
@@ -565,6 +592,7 @@ class MainWindow(QMainWindow):
             self.operator_window.set_fullscreen_state(self.isFullScreen())
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.operator_input_runtime.close()
         self._stop_recording()
         if self.motion_calibration_window is not None:
             self.motion_calibration_window.close()
@@ -679,6 +707,101 @@ class MainWindow(QMainWindow):
         if self._persist_ui_config is not None:
             self._persist_ui_config(next_ui_config)
         self._ui_config = next_ui_config
+
+    def _set_operator_input_config(self, config: OperatorInputConfig) -> None:
+        if not isinstance(config, OperatorInputConfig):
+            raise TypeError("config must be OperatorInputConfig")
+        previous = self._ui_config.input
+        next_ui_config = replace(self._ui_config, input=config)
+        if next_ui_config != self._ui_config and self._persist_ui_config is not None:
+            self._persist_ui_config(next_ui_config)
+        self._ui_config = next_ui_config
+        if hasattr(self, "operator_input_runtime"):
+            self.operator_input_runtime.apply_config(config)
+        if hasattr(self, "operator_window"):
+            self.operator_window.set_operator_input_config(config)
+        self._refresh_operator_control_label()
+        if config != previous:
+            changed_fields: list[str] = []
+            if config.enabled != previous.enabled:
+                changed_fields.append("enabled")
+            if config.deadzone != previous.deadzone:
+                changed_fields.append("deadzone")
+            for field_name in (
+                "full_max_speed_x_deg_s",
+                "full_max_speed_y_deg_s",
+                "trim_max_speed_x_deg_s",
+                "trim_max_speed_y_deg_s",
+            ):
+                if getattr(config, field_name) != getattr(previous, field_name):
+                    changed_fields.append(field_name)
+            if config.bindings != previous.bindings:
+                changed_fields.append("bindings")
+            self._emit_operator_input_event(
+                "config_changed",
+                enabled=config.enabled,
+                changed_fields=changed_fields,
+            )
+
+    def _start_input_binding_capture(self, action: str, slot: int) -> None:
+        if slot not in (1, 2):
+            raise ValueError("input binding slot must be 1 or 2")
+        if not hasattr(self, "operator_input_runtime"):
+            raise RuntimeError("operator input runtime is not ready")
+        self._emit_operator_input_event(
+            "binding_capture_started",
+            action=action,
+            slot=slot,
+        )
+        self.operator_input_runtime.begin_capture(
+            lambda binding: self._finish_input_binding_capture(
+                action, slot, binding
+            )
+        )
+
+    def _finish_input_binding_capture(
+        self,
+        action: str,
+        slot: int,
+        binding: InputBindingConfig | None,
+    ) -> None:
+        if binding is None:
+            self.operator_window.cancel_input_capture()
+            self._emit_operator_input_event(
+                "binding_capture_cancelled",
+                action=action,
+                slot=slot,
+            )
+            return
+        self._emit_operator_input_event(
+            "binding_captured",
+            action=action,
+            slot=slot,
+            binding=binding,
+        )
+        action_bindings = getattr(self._ui_config.input.bindings, action)
+        next_action = replace(action_bindings, **{f"binding_{slot}": binding})
+        bindings = replace(self._ui_config.input.bindings, **{action: next_action})
+        self._set_operator_input_config(
+            replace(self._ui_config.input, bindings=bindings)
+        )
+
+    def _refresh_operator_control_label(self) -> None:
+        if not hasattr(self, "operator_control_label"):
+            return
+        label = (
+            "ПОЛНОЕ"
+            if self._operator_control_mode is OperatorControlMode.FULL
+            else "ДОВОДКА"
+        )
+        self.operator_control_label.setText(f"УПРАВЛЕНИЕ: {label}")
+        enabled = self._ui_config.input.enabled
+        self.operator_control_label.setEnabled(enabled)
+        self.operator_control_label.setToolTip(
+            "Расширенное управление включено"
+            if enabled
+            else "Расширенное управление выключено в настройках ввода"
+        )
 
     def _set_show_stereo_right_camera(self, enabled: bool) -> None:
         enabled = bool(enabled)
@@ -1334,6 +1457,158 @@ class MainWindow(QMainWindow):
             self._recording_runtime.submit(packet)
         except (TypeError, ValueError) as error:
             LOGGER.error("Recording packet rejected: %s", error)
+
+    def _activate_crosshair_action(self) -> None:
+        result = self.main_view.displayed_result
+        point = self.main_view.aim_point
+        if result is None or point is None:
+            return
+        self._handle_main_click(result, point[0], point[1])
+
+    def _emit_operator_input_event(
+        self,
+        event_type: str,
+        *,
+        timestamp_ns: int | None = None,
+        **fields: object,
+    ) -> None:
+        result = (
+            self.main_view.displayed_result if hasattr(self, "main_view") else None
+        )
+        session = (
+            self._recording_runtime.session
+            if hasattr(self, "_recording_runtime")
+            and self._recording_runtime.state is RecordingState.RECORDING
+            else None
+        )
+        emit_event(
+            LOGGER,
+            "OPERATOR_INPUT_EVENT",
+            source_instance="ui:operator_input",
+            event_monotonic_ns=timestamp_ns,
+            event_type=event_type,
+            operator_control_mode=self._operator_control_mode.value,
+            recording_session_id=(
+                None if session is None else session.paths.session_id
+            ),
+            recording_camera=None if session is None else session.camera.value,
+            camera=None if result is None else result.frame.camera.value,
+            generation=None if result is None else result.frame.generation,
+            frame_id=None if result is None else result.frame.frame_id,
+            **fields,
+        )
+
+    def _observe_operator_input_devices(self, snapshot: OperatorInputSnapshot) -> None:
+        if not snapshot.enabled:
+            return
+        if snapshot.joystick_backend_ok != self._last_operator_joystick_backend_ok:
+            if self._last_operator_joystick_backend_ok is not None:
+                self._emit_operator_input_event(
+                    (
+                        "joystick_backend_recovered"
+                        if snapshot.joystick_backend_ok
+                        else "joystick_backend_unavailable"
+                    ),
+                    timestamp_ns=snapshot.timestamp_ns,
+                )
+            elif not snapshot.joystick_backend_ok:
+                self._emit_operator_input_event(
+                    "joystick_backend_unavailable",
+                    timestamp_ns=snapshot.timestamp_ns,
+                )
+            self._last_operator_joystick_backend_ok = snapshot.joystick_backend_ok
+
+        previous = set(self._last_operator_joysticks)
+        current = set(snapshot.connected_joysticks)
+        for guid, name in sorted(current - previous):
+            self._emit_operator_input_event(
+                "joystick_connected",
+                timestamp_ns=snapshot.timestamp_ns,
+                joystick_guid=guid,
+                joystick_name=name,
+            )
+        for guid, name in sorted(previous - current):
+            self._emit_operator_input_event(
+                "joystick_disconnected",
+                timestamp_ns=snapshot.timestamp_ns,
+                joystick_guid=guid,
+                joystick_name=name,
+            )
+        self._last_operator_joysticks = snapshot.connected_joysticks
+
+    def _handle_operator_input_snapshot(
+        self, snapshot: OperatorInputSnapshot
+    ) -> None:
+        self._observe_operator_input_devices(snapshot)
+        if snapshot.enabled and snapshot.toggle_control_mode_activated:
+            previous_mode = self._operator_control_mode
+            self._operator_control_mode = (
+                OperatorControlMode.FULL
+                if self._operator_control_mode is OperatorControlMode.TRIM
+                else OperatorControlMode.TRIM
+            )
+            self._refresh_operator_control_label()
+            self._emit_operator_input_event(
+                "control_mode_changed",
+                timestamp_ns=snapshot.timestamp_ns,
+                previous_mode=previous_mode.value,
+                new_mode=self._operator_control_mode.value,
+                reason="operator_binding",
+            )
+        if snapshot.enabled and snapshot.crosshair_action_activated:
+            point = self.main_view.aim_point
+            self._emit_operator_input_event(
+                "crosshair_action",
+                timestamp_ns=snapshot.timestamp_ns,
+                aim_x_px=None if point is None else point[0],
+                aim_y_px=None if point is None else point[1],
+            )
+            self._activate_crosshair_action()
+        config = self._ui_config.input
+        if self._operator_control_mode is OperatorControlMode.FULL:
+            max_x = config.full_max_speed_x_deg_s
+            max_y = config.full_max_speed_y_deg_s
+        else:
+            max_x = config.trim_max_speed_x_deg_s
+            max_y = config.trim_max_speed_y_deg_s
+        sample = OperatorMotionSample(
+            enabled=snapshot.enabled,
+            mode=self._operator_control_mode,
+            velocity_x_deg_s=snapshot.horizontal * max_x,
+            velocity_y_deg_s=snapshot.vertical * max_y,
+            timestamp_ns=snapshot.timestamp_ns,
+        )
+        if self._operator_motion_submit_due(sample):
+            self._mediator.submit_operator_motion(sample)
+            self._last_operator_motion_sample = sample
+            self._last_operator_motion_submit_ns = sample.timestamp_ns
+
+    def _operator_motion_submit_due(self, sample: OperatorMotionSample) -> bool:
+        previous = self._last_operator_motion_sample
+        last_submit_ns = self._last_operator_motion_submit_ns
+        if previous is None or last_submit_ns is None:
+            return True
+        if sample.enabled != previous.enabled or sample.mode is not previous.mode:
+            return True
+        if (
+            self._velocity_sign(sample.velocity_x_deg_s)
+            != self._velocity_sign(previous.velocity_x_deg_s)
+            or self._velocity_sign(sample.velocity_y_deg_s)
+            != self._velocity_sign(previous.velocity_y_deg_s)
+        ):
+            return True
+        return (
+            sample.timestamp_ns - last_submit_ns
+            >= _OPERATOR_MOTION_SUBMIT_INTERVAL_NS
+        )
+
+    @staticmethod
+    def _velocity_sign(value: float) -> int:
+        if value > 0.0:
+            return 1
+        if value < 0.0:
+            return -1
+        return 0
 
     def _request_other_mode(self) -> None:
         self._abort_motion_calibration("запрошена смена режима")

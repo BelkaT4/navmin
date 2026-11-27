@@ -239,6 +239,20 @@ class TurretControlMode(Enum):
     TRACKING = "tracking"
 
 
+class OperatorControlMode(Enum):
+    FULL = "full"
+    TRIM = "trim"
+
+
+@dataclass(frozen=True)
+class OperatorMotionSample:
+    enabled: bool
+    mode: OperatorControlMode
+    velocity_x_deg_s: float
+    velocity_y_deg_s: float
+    timestamp_ns: int
+
+
 @dataclass(frozen=True)
 class TrackingError:
     target: TargetRef
