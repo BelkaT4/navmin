@@ -26,7 +26,7 @@
 } while (0)
 
 typedef struct {
-    uint8_t bytes[TEST_RESPONSE_CAPACITY][NAVMIN_MIN_RESPONSE_LENGTH];
+    uint8_t bytes[TEST_RESPONSE_CAPACITY][NAVMIN_MAX_RESPONSE_LENGTH];
     uint8_t lengths[TEST_RESPONSE_CAPACITY];
     unsigned count;
     unsigned safety_count_at_emit[TEST_RESPONSE_CAPACITY];
@@ -35,10 +35,13 @@ typedef struct {
 
 typedef struct {
     unsigned emergency_count;
+    unsigned get_status_count;
     unsigned execute_count;
     uint8_t last_command;
+    uint8_t status_flags;
     uint32_t last_execute_time_ms;
     navmin_result_code_t next_result;
+    navmin_result_code_t status_result;
 } executor_state_t;
 
 static uint16_t read_u16_le(const uint8_t *bytes)
@@ -99,6 +102,17 @@ static navmin_result_code_t execute_command(
     return state->next_result;
 }
 
+static navmin_result_code_t get_status(void *context, uint8_t *status_flags)
+{
+    executor_state_t *state = context;
+
+    ++state->get_status_count;
+    if (state->status_result == NAVMIN_RESULT_OK) {
+        *status_flags = state->status_flags;
+    }
+    return state->status_result;
+}
+
 static void capture_response(
     void *context,
     const uint8_t *response,
@@ -108,7 +122,8 @@ static void capture_response(
     response_log_t *log = context;
 
     ASSERT_TRUE(log->count < TEST_RESPONSE_CAPACITY);
-    ASSERT_EQ_U32(NAVMIN_MIN_RESPONSE_LENGTH, response_length);
+    ASSERT_TRUE(response_length >= NAVMIN_MIN_RESPONSE_LENGTH);
+    ASSERT_TRUE(response_length <= NAVMIN_MAX_RESPONSE_LENGTH);
     memcpy(log->bytes[log->count], response, response_length);
     log->lengths[log->count] = response_length;
     log->safety_count_at_emit[log->count] =
@@ -126,8 +141,10 @@ static void init_protocol(
 
     memset(state, 0, sizeof(*state));
     state->next_result = NAVMIN_RESULT_OK;
+    state->status_result = NAVMIN_RESULT_OK;
     executor.context = state;
     executor.emergency_stop = emergency_stop;
+    executor.get_status = get_status;
     executor.execute_command = execute_command;
     navmin_protocol_init(protocol, initial_expected_request_id, executor);
 }
@@ -190,6 +207,7 @@ static void test_crc_known_vectors(void)
 static void test_command_and_result_vocabulary_matches_v1(void)
 {
     ASSERT_EQ_U32(0x02U, NAVMIN_COMMAND_PING);
+    ASSERT_EQ_U32(0x03U, NAVMIN_COMMAND_GET_STATUS);
     ASSERT_EQ_U32(0x10U, NAVMIN_COMMAND_SET_CONFIG);
     ASSERT_EQ_U32(0x11U, NAVMIN_COMMAND_SET_BAUDRATE);
     ASSERT_EQ_U32(0x20U, NAVMIN_COMMAND_MOVE_RELATIVE);
@@ -207,6 +225,124 @@ static void test_command_and_result_vocabulary_matches_v1(void)
     ASSERT_EQ_U32(0x06U, NAVMIN_RESULT_NOT_CONFIGURED);
     ASSERT_EQ_U32(0x07U, NAVMIN_RESULT_INVALID_STATE);
     ASSERT_EQ_U32(0x08U, NAVMIN_RESULT_INTERNAL_ERROR);
+}
+
+static void assert_status_response(
+    const response_log_t *log,
+    unsigned index,
+    uint16_t request_id,
+    uint8_t status_flags
+)
+{
+    const uint8_t *response;
+    uint16_t expected_crc;
+    uint16_t actual_crc;
+
+    ASSERT_TRUE(index < log->count);
+    response = log->bytes[index];
+    ASSERT_EQ_U32(NAVMIN_MAX_RESPONSE_LENGTH, log->lengths[index]);
+    ASSERT_EQ_U32(NAVMIN_MAX_RESPONSE_LENGTH, response[2]);
+    ASSERT_EQ_U32(request_id, read_u16_le(&response[3]));
+    ASSERT_EQ_U32(NAVMIN_COMMAND_GET_STATUS, response[5]);
+    ASSERT_EQ_U32(NAVMIN_RESULT_OK, response[6]);
+    ASSERT_EQ_U32(status_flags, response[7]);
+    expected_crc = read_u16_le(&response[NAVMIN_MAX_RESPONSE_LENGTH - 2U]);
+    actual_crc = navmin_crc16_modbus(
+        &response[2],
+        NAVMIN_MAX_RESPONSE_LENGTH - 4U);
+    ASSERT_EQ_U32(expected_crc, actual_crc);
+}
+
+static void test_get_status_returns_payload_and_exact_retry_replays_snapshot(void)
+{
+    navmin_protocol_t protocol;
+    executor_state_t state;
+    response_log_t log = {0};
+    uint8_t request[8];
+    uint32_t now = 0U;
+    uint8_t first_flags = (uint8_t)(
+        NAVMIN_STATUS_FLAG_MOTORS_ON |
+        NAVMIN_STATUS_FLAG_CONFIGURED |
+        NAVMIN_STATUS_FLAG_MOTION_ACTIVE);
+
+    init_protocol(&protocol, &state, 0U);
+    state.status_flags = first_flags;
+    build_request(request, 0U, NAVMIN_COMMAND_GET_STATUS, NULL, 0U);
+    feed_bytes(&protocol, &log, request, sizeof(request), &now);
+
+    ASSERT_EQ_U32(1U, state.get_status_count);
+    assert_status_response(&log, 0U, 0U, first_flags);
+
+    state.status_flags = NAVMIN_STATUS_FLAG_CONFIGURED;
+    feed_bytes(&protocol, &log, request, sizeof(request), &now);
+
+    ASSERT_EQ_U32(1U, state.get_status_count);
+    assert_status_response(&log, 1U, 0U, first_flags);
+    ASSERT_TRUE(memcmp(
+        log.bytes[0],
+        log.bytes[1],
+        NAVMIN_MAX_RESPONSE_LENGTH) == 0);
+
+    build_request(request, 1U, NAVMIN_COMMAND_GET_STATUS, NULL, 0U);
+    feed_bytes(&protocol, &log, request, sizeof(request), &now);
+
+    ASSERT_EQ_U32(2U, state.get_status_count);
+    assert_status_response(
+        &log,
+        2U,
+        1U,
+        NAVMIN_STATUS_FLAG_CONFIGURED);
+}
+
+static void test_get_status_error_has_no_payload(void)
+{
+    navmin_protocol_t protocol;
+    executor_state_t state;
+    response_log_t log = {0};
+    uint8_t request[8];
+    uint32_t now = 0U;
+
+    init_protocol(&protocol, &state, 0U);
+    state.status_result = NAVMIN_RESULT_INTERNAL_ERROR;
+    build_request(request, 0U, NAVMIN_COMMAND_GET_STATUS, NULL, 0U);
+    feed_bytes(&protocol, &log, request, sizeof(request), &now);
+
+    ASSERT_EQ_U32(1U, state.get_status_count);
+    assert_response(
+        &log,
+        0U,
+        0U,
+        NAVMIN_COMMAND_GET_STATUS,
+        NAVMIN_RESULT_INTERNAL_ERROR);
+}
+
+static void test_get_status_rejects_request_payload_without_reading_status(void)
+{
+    navmin_protocol_t protocol;
+    executor_state_t state;
+    response_log_t log = {0};
+    uint8_t request[9];
+    uint8_t junk = UINT8_C(0xA5);
+    uint32_t now = 0U;
+    size_t length;
+
+    init_protocol(&protocol, &state, 0U);
+    length = build_request(
+        request,
+        0U,
+        NAVMIN_COMMAND_GET_STATUS,
+        &junk,
+        1U);
+    feed_bytes(&protocol, &log, request, length, &now);
+
+    ASSERT_EQ_U32(0U, state.get_status_count);
+    assert_response(
+        &log,
+        0U,
+        0U,
+        NAVMIN_COMMAND_GET_STATUS,
+        NAVMIN_RESULT_PARSE_ERROR);
+    ASSERT_EQ_U32(1U, navmin_protocol_expected_request_id(&protocol));
 }
 
 static void test_pc_ping_wire_vector_is_accepted(void)
@@ -678,6 +814,9 @@ int main(void)
 {
     test_crc_known_vectors();
     test_command_and_result_vocabulary_matches_v1();
+    test_get_status_returns_payload_and_exact_retry_replays_snapshot();
+    test_get_status_error_has_no_payload();
+    test_get_status_rejects_request_payload_without_reading_status();
     test_pc_ping_wire_vector_is_accepted();
     test_minimal_valid_frame_and_response_encoding();
     test_garbage_before_start();
@@ -700,6 +839,6 @@ int main(void)
     test_malformed_emergency_runs_safety_before_parse_error();
     test_exact_emergency_retry_does_not_run_safety_twice();
 
-    puts("navmin firmware protocol host tests: PASS (23 cases)");
+    puts("navmin firmware protocol host tests: PASS (26 cases)");
     return EXIT_SUCCESS;
 }

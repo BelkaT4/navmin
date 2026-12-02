@@ -32,6 +32,16 @@ class CandidateDetectorConfig:
     detector_weight: float = 0.20
     reject_line_components: bool = False
     visible_line_recovery_enabled: bool = False
+    visible_component_split_enabled: bool = False
+    visible_window_reconstruction_enabled: bool = False
+    visible_window_confirmation_enabled: bool = False
+    visible_viewpoint_window_enabled: bool = False
+    visible_registered_seed_enabled: bool = False
+    visible_geometry_support_enabled: bool = False
+    visible_window_grouping_enabled: bool = False
+    visible_foreground_identity_enabled: bool = False
+    visible_window_handoff_enabled: bool = False
+    visible_window_pending_maneuver_enabled: bool = False
 
     # HOTFIX-3 target-relative size filtering/ranking.  These parameters are
     # ignored during the first ACQUIRE click where expected_area_px is unknown.
@@ -149,6 +159,11 @@ class Candidate:
     size_prior: float = 1.0
     detection_channel: str = "NORMAL"  # NORMAL | MICRO | LINE_RECOVERY
     separated_from_line: bool = False
+    # Explicit hypothesis compatibility, NEVER a replacement pixel area.
+    window_geometry_ratio: float | None = None
+    registered_support_pixels: int = 0
+    registered_support_points: int = 0
+    window_group: tuple | None = None
 
     @property
     def center(self) -> tuple[float, float]:
@@ -190,6 +205,16 @@ def config_from_dict(data: dict | None) -> CandidateDetectorConfig:
         detector_weight=float(data.get("detector_weight", 0.20)),
         reject_line_components=bool(data.get("reject_line_components", False)),
         visible_line_recovery_enabled=bool(data.get("visible_line_recovery_enabled", False)),
+        visible_component_split_enabled=bool(data.get("visible_component_split_enabled", False)),
+        visible_window_reconstruction_enabled=bool(data.get("visible_window_reconstruction_enabled", False)),
+        visible_window_confirmation_enabled=bool(data.get("visible_window_confirmation_enabled", False)),
+        visible_viewpoint_window_enabled=bool(data.get("visible_viewpoint_window_enabled", False)),
+        visible_registered_seed_enabled=bool(data.get("visible_registered_seed_enabled", False)),
+        visible_geometry_support_enabled=bool(data.get("visible_geometry_support_enabled", False)),
+        visible_window_grouping_enabled=bool(data.get("visible_window_grouping_enabled", False)),
+        visible_foreground_identity_enabled=bool(data.get("visible_foreground_identity_enabled", False)),
+        visible_window_handoff_enabled=bool(data.get("visible_window_handoff_enabled", False)),
+        visible_window_pending_maneuver_enabled=bool(data.get("visible_window_pending_maneuver_enabled", False)),
         adaptive_area_enabled=bool(data.get("adaptive_area_enabled", True)),
         adaptive_hard_max_area_px=int(data.get("adaptive_hard_max_area_px", 50000)),
         adaptive_min_area_ratio=float(data.get("adaptive_min_area_ratio", 0.15)),
@@ -585,6 +610,51 @@ def detect_local_candidates(
                 ),
             )
         )
+
+    if (
+        cfg.visible_component_split_enabled
+        and cfg.method == "local_contrast_components"
+        and expected is not None
+        and expected >= 100
+        and not any(c.distance_to_click_px <= max(35.0, sqrt(expected)) for c in provisional)
+    ):
+        from navmin.vision.processors.vt11.acquisition.contrast_split import split_oversized_components
+
+        children = split_oversized_components(
+            response,
+            labels,
+            stats,
+            threshold,
+            selection,
+            expected,
+            (effective_min_area, effective_max_area),
+        )
+        for child in children:
+            x, y, w, h = child["bbox"]
+            cx, cy = child["center"]
+            cx += roi.x
+            cy += roi.y
+            distance = hypot(cx - selection.click_x, cy - selection.click_y)
+            spatial = exp(-distance**2 / (2 * cfg.spatial_sigma_px**2))
+            strength = min(1.0, child["mean_response"] / max(threshold * 2.0, 1e-6))
+            size = _expected_area_prior(child["area"], expected, cfg.expected_area_sigma_log)
+            provisional.append(
+                Candidate(
+                    candidate_id=0,
+                    bbox=RoiRect(roi.x + x, roi.y + y, w, h),
+                    center_x=cx,
+                    center_y=cy,
+                    area_px=child["area"],
+                    mean_response=child["mean_response"],
+                    peak_response=child["peak_response"],
+                    distance_to_click_px=distance,
+                    spatial_prior=spatial,
+                    detector_strength=strength,
+                    rank_score=spatial_w * spatial + detector_w * strength + size_w * size,
+                    size_prior=size,
+                    detection_channel="CONTRAST_SPLIT",
+                )
+            )
 
     sort_key = lambda c: (-c.rank_score, c.distance_to_click_px, -c.size_prior, -c.mean_response, c.bbox.y, c.bbox.x)
 

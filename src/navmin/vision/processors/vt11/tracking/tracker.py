@@ -445,6 +445,9 @@ class TrackCandidateScore:
     hud_soft_overlap: float = 0.0
     hud_hard_reject: bool = False
     hud_negative_penalty: float = 0.0
+    foreground_used: bool = False
+    foreground_reason: str = ""
+    foreground_margin: float | None = None
 
 
 @dataclass(frozen=True)
@@ -517,6 +520,9 @@ class TrackFrameResult:
     hud_soft_overlap: float = 0.0
     hud_hard_reject: bool = False
     hud_negative_penalty: float = 0.0
+    foreground_used: bool = False
+    foreground_reason: str = ""
+    foreground_margin: float | None = None
     reticle_occlusion_active: bool = False
     reticle_occlusion_frames: int = 0
     reticle_exit_hits: int = 0
@@ -648,6 +654,7 @@ def _rank_candidates(
     expected_area_px: float | None = None,
     reliable_scale_anchor: ReliableScaleAnchor | None = None,
     frame_index: int | None = None,
+    foreground_identity: bool = False,
 ) -> list[TrackCandidateScore]:
     iw = cfg.identity_weight if identity_weight is None else float(identity_weight)
     mw = cfg.motion_weight if motion_weight is None else float(motion_weight)
@@ -658,8 +665,39 @@ def _rank_candidates(
     for candidate in candidates:
         descriptor = descriptor_from_candidate(frame, candidate)
         similarity = bank.similarity(descriptor, identity_weights=identity_weights)
+        foreground_result = None
+        if (
+            foreground_identity
+            and candidate.detection_channel == "WINDOW_RECONSTRUCTION"
+            and candidate.window_geometry_ratio is not None
+            and (thermal_profile is None or not thermal_profile.is_thermal)
+        ):
+            from navmin.vision.processors.vt11.tracking.foreground_identity import (
+                compare_foreground_identity,
+            )
+
+            foreground_result = compare_foreground_identity(
+                frame, candidate, descriptor, bank, identity_weights
+            )
+            similarity = foreground_result.similarity
         motion = _motion_score(candidate.center, predicted_xy, msigma)
-        if expected_area_px is not None and expected_area_px > 0:
+        geometry_ratio = candidate.window_geometry_ratio
+        geometry_supported = bool(
+            candidate.detection_channel == "WINDOW_RECONSTRUCTION"
+            and geometry_ratio is not None
+            and np.isfinite(geometry_ratio)
+            and 0.4 <= geometry_ratio <= 2.5
+            and (
+                candidate.registered_support_pixels >= 24
+                or candidate.registered_support_points >= 3
+            )
+            and (thermal_profile is None or not thermal_profile.is_thermal)
+        )
+        if geometry_supported:
+            # This ratio measures compatibility of an image-fitted window with
+            # trusted geometry.  It is not a measured physical target area.
+            size_score = float(exp(-abs(np.log(geometry_ratio)) / 0.65))
+        elif expected_area_px is not None and expected_area_px > 0:
             size_ratio = abs(np.log(max(float(candidate.area_px), 1.0) / max(float(expected_area_px), 1.0)))
             size_score = float(exp(-size_ratio / 0.65))
         else:
@@ -717,6 +755,13 @@ def _rank_candidates(
                 size_score=float(size_score),
                 total_score=float(total),
                 raw_total_score=float(raw_total),
+                foreground_used=bool(foreground_result and foreground_result.used),
+                foreground_reason=(
+                    "" if foreground_result is None else foreground_result.reason
+                ),
+                foreground_margin=(
+                    None if foreground_result is None else foreground_result.negative_margin
+                ),
                 scale_reliable_area_px=float(scale_metrics.reliable_area_px) if scale_metrics is not None else 0.0,
                 scale_log_distance=float(scale_metrics.log_distance) if scale_metrics is not None else 0.0,
                 scale_allowed_log_distance=float(scale_metrics.allowed_log_distance) if scale_metrics is not None else 0.0,
@@ -826,6 +871,8 @@ def _tracking_incremental_engine(
     initial_memory_freeze_until_frame: int = -1,
     live_features: Vt11LiveFeatures | None = None,
     continuity_state: _TrackingContinuityState | None = None,
+    window_reconstructor=None,
+    frame_timestamp_reader: Callable[[int], float | None] | None = None,
 ) -> Iterator[TrackFrameResult]:
     """Track until EOF/LOST with event-driven HOTFIX-6 motion recovery.
 
@@ -891,6 +938,38 @@ def _tracking_incremental_engine(
             ),
         )
     runtime_detector = runtime_detector_config(detector_config, thermal_profile)
+    if (
+        runtime_detector.visible_window_reconstruction_enabled
+        and runtime_detector.method == "local_contrast_components"
+        and window_reconstructor is None
+    ):
+        from navmin.vision.processors.vt11.tracking.window_reconstruction import (
+            WindowReconstructor,
+        )
+
+        window_reconstructor = WindowReconstructor(reference_bank)
+    window_confirmation = None
+    if (
+        window_reconstructor is not None
+        and runtime_detector.visible_window_reconstruction_enabled
+        and runtime_detector.visible_window_confirmation_enabled
+        and runtime_detector.method == "local_contrast_components"
+    ):
+        from navmin.vision.processors.vt11.tracking.window_confirmation import (
+            WindowConfirmation,
+        )
+
+        if window_reconstructor.confirmation is None:
+            window_reconstructor.confirmation = WindowConfirmation(
+                config.lost_after_misses,
+                require_window_pair=runtime_detector.visible_window_handoff_enabled,
+            )
+        window_confirmation = window_reconstructor.confirmation
+    pending_maneuver_enabled = bool(
+        runtime_detector.visible_window_pending_maneuver_enabled
+        and window_confirmation is not None
+        and window_confirmation.require_window_pair
+    )
     live_feature_revision = -1
     warmup_points: list[MotionPoint] = []
     drift_rescue_streak = 0
@@ -992,6 +1071,13 @@ def _tracking_incremental_engine(
             )
             maneuver_search_enabled = live_snapshot.day_maneuver_search_enabled
         analysis_frame = preprocess_frame(frame, thermal_profile)
+        if window_confirmation is not None:
+            source_time = (
+                None
+                if frame_timestamp_reader is None
+                else frame_timestamp_reader(frame_index)
+            )
+            window_confirmation.begin_frame(analysis_frame, frame_index, source_time)
         warmup = (frame_index - start_frame) < config.track_warmup_frames
 
         frame_quality = estimate_frame_reliability(quality_reference_frame, frame, config=quality_cfg)
@@ -1081,6 +1167,7 @@ def _tracking_incremental_engine(
             *,
             motion_sigma_override: float | None = None,
             radius_override: int | None = None,
+            include_windows: bool = True,
         ):
             nonlocal detector_time_ms, identity_time_ms
             selection = make_operator_selection(
@@ -1129,6 +1216,94 @@ def _tracking_incremental_engine(
                     frame_index=frame_index,
                 )
                 identity_time_ms += (perf_counter() - ti) * 1000.0
+
+            normal_gap = (
+                ranked[0].total_score - ranked[1].total_score
+                if len(ranked) > 1
+                else (ranked[0].total_score if ranked else 0.0)
+            )
+            normal_reasons = (
+                _gate_reasons(ranked[0], normal_gap, config, warmup=warmup)
+                if ranked
+                else []
+            )
+            if (
+                include_windows
+                and window_reconstructor is not None
+                and effective_detector.visible_window_reconstruction_enabled
+                and effective_detector.method == "local_contrast_components"
+                and (
+                    not ranked
+                    or normal_reasons
+                    or ranked[0].candidate.detection_channel
+                    in ("LINE_RECOVERY", "CONTRAST_SPLIT")
+                )
+            ):
+                extra_start = perf_counter()
+                windows = window_reconstructor.propose(
+                    analysis_frame,
+                    selection,
+                    float(expected_area_px),
+                    effective_detector,
+                    support_candidates=detection.candidates,
+                )
+                detector_time_ms += (perf_counter() - extra_start) * 1000.0
+                if windows:
+                    extra_start = perf_counter()
+                    reconstructed = _rank_candidates(
+                        analysis_frame,
+                        windows,
+                        reference_bank,
+                        pred_xy,
+                        cfg=config,
+                        identity_weights=identity_weights,
+                        thermal_profile=thermal_profile,
+                        identity_weight=(
+                            config.warmup_identity_weight if warmup else None
+                        ),
+                        expected_area_px=float(expected_area_px),
+                        motion_weight=config.warmup_motion_weight if warmup else None,
+                        size_weight=config.warmup_size_weight if warmup else None,
+                        motion_sigma_px=(
+                            motion_sigma_override
+                            if motion_sigma_override is not None
+                            else (config.warmup_motion_sigma_px if warmup else None)
+                        ),
+                        reliable_scale_anchor=reliable_scale_anchor,
+                        frame_index=frame_index,
+                        foreground_identity=(
+                            effective_detector.visible_foreground_identity_enabled
+                        ),
+                    )
+                    if (
+                        any(item.foreground_used for item in reconstructed)
+                        and window_reconstructor.first_foreground_frame is None
+                    ):
+                        window_reconstructor.first_foreground_frame = frame_index
+                    from navmin.vision.processors.vt11.tracking.window_reconstruction import (
+                        merge_reconstructed_scores,
+                    )
+
+                    ranked, merge_trace = merge_reconstructed_scores(
+                        ranked, reconstructed, float(expected_area_px)
+                    )
+                    if effective_detector.visible_window_grouping_enabled:
+                        from navmin.vision.processors.vt11.tracking.window_groups import (
+                            group_window_scores,
+                        )
+
+                        ranked, group_trace = group_window_scores(
+                            ranked, float(expected_area_px)
+                        )
+                        merge_trace.extend(group_trace)
+                        if (
+                            group_trace
+                            and window_reconstructor.first_grouped_frame is None
+                        ):
+                            window_reconstructor.first_grouped_frame = frame_index
+                    if window_reconstructor.last_trace is not None:
+                        window_reconstructor.last_trace["merge"] = merge_trace
+                    identity_time_ms += (perf_counter() - extra_start) * 1000.0
             return detection, ranked
 
         detection, ranked = evaluate_at_prediction(predicted)
@@ -1156,6 +1331,16 @@ def _tracking_incremental_engine(
             primary_failed = not ranked or bool(
                 _gate_reasons(ranked[0], primary_gap, config, warmup=False)
             )
+            pending_window = bool(
+                pending_maneuver_enabled
+                and window_confirmation is not None
+                and ranked
+                and ranked[0].candidate.detection_channel == "WINDOW_RECONSTRUCTION"
+                and window_confirmation.image_sequence_pending(
+                    ranked[0].candidate, float(expected_area_px)
+                )
+            )
+            primary_failed = primary_failed or pending_window
             if primary_failed:
                 origin = timed_history[-1].xy
                 center = origin
@@ -1171,6 +1356,7 @@ def _tracking_incremental_engine(
                     center,
                     motion_sigma_override=float(alternate_radius),
                     radius_override=alternate_radius,
+                    include_windows=not pending_maneuver_enabled,
                 )
                 alternative_gap = (
                     alternate[0].total_score - alternate[1].total_score
@@ -1733,6 +1919,26 @@ def _tracking_incremental_engine(
             # not let a stale gap/score caused by the guard band keep us blind.
             reasons = [r for r in reasons if r == "HUD_HARD_REJECT" or r.startswith("SCALE_")]
 
+        if best.candidate.detection_channel == "WINDOW_RECONSTRUCTION":
+            # A reconstructed crop must still pass every ordinary image gate.
+            # Keep those reasons even when another rescue path had cleared them.
+            reasons = list(
+                dict.fromkeys(
+                    [
+                        *reasons,
+                        *_gate_reasons(best, gap, config, warmup=warmup),
+                    ]
+                )
+            )
+            if window_confirmation is not None:
+                window_decision = window_confirmation.assess(
+                    best.candidate,
+                    float(expected_area_px),
+                    eligible=not reasons,
+                )
+                if not window_decision.confirmed:
+                    reasons.append(window_decision.reason)
+
         confidence = _diagnostic_confidence(best, gap, config)
         adapt_event = None
         motion_break_triggered = False
@@ -1824,6 +2030,8 @@ def _tracking_incremental_engine(
                 and (not warmup or prediction_error <= config.warmup_max_unexplained_jump_px)
                 and (not scale_suspicious or scale_quarantine_confirmed)
                 and not selected.separated_from_line
+                and selected.detection_channel
+                not in ("CONTRAST_SPLIT", "WINDOW_RECONSTRUCTION")
             )
             trusted_anchor = bool(
                 frame_index > memory_freeze_until_frame
@@ -1848,6 +2056,12 @@ def _tracking_incremental_engine(
                     )
                 )
             )
+            trusted_anchor = bool(
+                trusted_anchor
+                and not selected.separated_from_line
+                and selected.detection_channel
+                not in ("CONTRAST_SPLIT", "WINDOW_RECONSTRUCTION")
+            )
             if trusted_anchor:
                 reliable_anchor_xy = (float(selected.center_x), float(selected.center_y))
                 reliable_anchor_frame = int(frame_index)
@@ -1856,6 +2070,8 @@ def _tracking_incremental_engine(
                 and reliable_scale_anchor.config.enabled
                 and frame_index > memory_freeze_until_frame
                 and not selected.separated_from_line
+                and selected.detection_channel
+                not in ("CONTRAST_SPLIT", "WINDOW_RECONSTRUCTION")
             ):
                 if scale_quarantine_confirmed:
                     recent_areas = [float(e["area"]) for e in list(scale_evidence)[-max(1, scale_quarantine_required_hits):]]
@@ -1882,6 +2098,29 @@ def _tracking_incremental_engine(
                 proposed_area = (1.0 - a_area) * expected_area_px + a_area * float(max(1, selected.area_px))
                 step = float(config.size_update_max_step_ratio)
                 expected_area_px = min(expected_area_px * step, max(expected_area_px / step, proposed_area))
+            if (
+                window_reconstructor is not None
+                and runtime_detector.visible_window_reconstruction_enabled
+                and runtime_detector.method == "local_contrast_components"
+            ):
+                window_reconstructor.update_trusted(
+                    analysis_frame,
+                    selected,
+                    frame_index,
+                    expected_area_px,
+                    trusted=bool(
+                        trusted_scale and trusted_anchor and not frame_degraded_active
+                    ),
+                )
+                if window_confirmation is not None:
+                    window_confirmation.accept(
+                        selected,
+                        trusted_normal=bool(
+                            trusted_scale
+                            and trusted_anchor
+                            and not frame_degraded_active
+                        ),
+                    )
             status = "TRACK"
             if maneuver_relocked:
                 reason = "ACCEPTED_DAY_MANEUVER_RELOCK"
@@ -1903,6 +2142,10 @@ def _tracking_incremental_engine(
                 reason = "ACCEPTED_DRIFT_RESCUE"
             elif anchor_continuity_override:
                 reason = "ACCEPTED_ANCHOR_CONTINUITY"
+            elif selected.detection_channel == "WINDOW_RECONSTRUCTION":
+                reason = "ACCEPTED_WINDOW_RECONSTRUCTION"
+            elif selected.detection_channel == "CONTRAST_SPLIT":
+                reason = "ACCEPTED_CONTRAST_SPLIT"
             elif selected.detection_channel == "LINE_RECOVERY":
                 reason = "ACCEPTED_LINE_RECOVERY_CONFIRMED"
             elif selected.separated_from_line:
@@ -1915,6 +2158,14 @@ def _tracking_incremental_engine(
                 if frame_index <= memory_freeze_until_frame:
                     adapt_event = adaptation_adapter.blocked_event(
                         frame_index, "BLOCKED_DAY_MANEUVER_RELOCK"
+                    )
+                elif selected.detection_channel == "WINDOW_RECONSTRUCTION":
+                    adapt_event = adaptation_adapter.blocked_event(
+                        frame_index, "BLOCKED_WINDOW_RECONSTRUCTION"
+                    )
+                elif selected.detection_channel == "CONTRAST_SPLIT":
+                    adapt_event = adaptation_adapter.blocked_event(
+                        frame_index, "BLOCKED_CONTRAST_SPLIT"
                     )
                 elif selected.separated_from_line:
                     adapt_event = adaptation_adapter.blocked_event(frame_index, "BLOCKED_LINE_OVERLAP")
@@ -2099,6 +2350,8 @@ class TrackingRuntime:
         reliable_scale_anchor: ReliableScaleAnchor | None = None,
         initial_memory_freeze_until_frame: int = -1,
         live_features: Vt11LiveFeatures | None = None,
+        window_reconstructor=None,
+        frame_timestamp_reader: Callable[[int], float | None] | None = None,
         frame_count: int | None = None,
         _adaptation_event_history_limit: int | None = DEFAULT_ADAPTATION_EVENT_HISTORY,
     ) -> None:
@@ -2127,8 +2380,20 @@ class TrackingRuntime:
         self.done = bool(frame_count is not None and start_frame >= frame_count)
         self.last_result: TrackFrameResult | None = None
         self._pending_frame: np.ndarray | None = None
+        self._pending_source_timestamp_s: float | None = None
         self._adaptation_adapter = adaptation_adapter
         self._adaptation_event_history_limit = _adaptation_event_history_limit
+        if (
+            window_reconstructor is None
+            and detector_config.visible_window_reconstruction_enabled
+            and (thermal_profile is None or not thermal_profile.is_thermal)
+        ):
+            from navmin.vision.processors.vt11.tracking.window_reconstruction import (
+                WindowReconstructor,
+            )
+
+            window_reconstructor = WindowReconstructor(reference_bank)
+        self.window_reconstructor = window_reconstructor
         self._continuity_state = _TrackingContinuityState()
         self.initial_last_center = validated_history[-1].xy
         self.initial_expected_area_px = float(
@@ -2145,6 +2410,11 @@ class TrackingRuntime:
             frame = self._pending_frame
             self._pending_frame = None
             return int(frame_index), frame
+
+        def runtime_frame_timestamp_reader(frame_index: int) -> float | None:
+            if frame_timestamp_reader is not None:
+                return frame_timestamp_reader(frame_index)
+            return self._pending_source_timestamp_s
 
         engine_frame_count = self.frame_count if self.frame_count is not None else 2**63 - 1
         self._engine = _tracking_incremental_engine(
@@ -2167,21 +2437,35 @@ class TrackingRuntime:
             initial_memory_freeze_until_frame=initial_memory_freeze_until_frame,
             live_features=live_features,
             continuity_state=self._continuity_state,
+            window_reconstructor=self.window_reconstructor,
+            frame_timestamp_reader=runtime_frame_timestamp_reader,
         )
 
-    def step(self, frame: np.ndarray) -> TrackFrameResult:
+    def step(
+        self,
+        frame: np.ndarray,
+        *,
+        source_timestamp_s: float | None = None,
+    ) -> TrackFrameResult:
         """Process exactly the next TRACK frame."""
         if self.done:
             raise RuntimeError("tracking runtime is already complete")
         if self._pending_frame is not None:
             raise RuntimeError("tracking runtime already has a pending frame")
         self._pending_frame = frame
+        self._pending_source_timestamp_s = source_timestamp_s
         try:
             item = next(self._engine)
         except StopIteration as exc:
             self.done = True
             self._pending_frame = None
+            self._pending_source_timestamp_s = None
             raise RuntimeError("tracking runtime completed without a frame result") from exc
+        finally:
+            # The timestamp belongs to exactly one supplied frame.  The image is
+            # consumed by ``frame_reader`` inside the engine; clear the paired
+            # timestamp after that one iteration completes.
+            self._pending_source_timestamp_s = None
         self.last_result = item
         self.next_frame_index = int(item.frame_index) + 1
         if (
@@ -2237,11 +2521,19 @@ class TrackingRuntime:
         }
         if self._adaptation_adapter is not None:
             sizes["adaptation_events"] = len(self._adaptation_adapter.events)
+        if (
+            self.window_reconstructor is not None
+            and self.window_reconstructor.confirmation is not None
+        ):
+            confirmation = self.window_reconstructor.confirmation
+            sizes["window_confirmation_images"] = len(confirmation.images)
+            sizes["window_confirmation_hits"] = len(confirmation.hits)
         return sizes
 
     def close(self) -> None:
         self.done = True
         self._pending_frame = None
+        self._pending_source_timestamp_s = None
         self._engine.close()
 
 
@@ -2266,6 +2558,8 @@ def run_tracking(
     scale_model: ScaleStabilityModel | None = None,
     reliable_scale_anchor: ReliableScaleAnchor | None = None,
     initial_memory_freeze_until_frame: int = -1,
+    window_reconstructor=None,
+    frame_timestamp_reader: Callable[[int], float | None] | None = None,
 ) -> TrackingResult:
     """Compatibility batch wrapper over :class:`TrackingRuntime`."""
     adapt_event_start = len(adaptation_adapter.events) if adaptation_adapter is not None else 0
@@ -2287,6 +2581,8 @@ def run_tracking(
         scale_model=scale_model,
         reliable_scale_anchor=reliable_scale_anchor,
         initial_memory_freeze_until_frame=initial_memory_freeze_until_frame,
+        window_reconstructor=window_reconstructor,
+        frame_timestamp_reader=frame_timestamp_reader,
         _adaptation_event_history_limit=None,
     )
     results: list[TrackFrameResult] = []

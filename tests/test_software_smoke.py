@@ -2090,7 +2090,7 @@ def test_generation_restart_and_preview_swap_clear_active_tracking() -> None:
     _assert_runtime_threads_stopped(runtime)
 
 
-def test_turret_disconnect_clears_tracking_recovers_off_and_remains_usable() -> None:
+def test_turret_disconnect_clears_tracking_preserves_motor_on_and_remains_usable() -> None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
     from PyQt6.QtCore import Qt
@@ -2144,6 +2144,10 @@ def test_turret_disconnect_clears_tracking_recovers_off_and_remains_usable() -> 
         overview_before = runtime.overview_pipeline.latest_result.get().frame.frame_id
         stereo_before = runtime.stereo_left_pipeline.latest_result.get().frame.frame_id
 
+        assert runtime.mediator.turret_state.motor_state is MotorState.ON
+        motor_on_before = len(_executed(factory.endpoint, CommandCode.MOTOR_ON))
+        motor_off_before = len(_executed(factory.endpoint, CommandCode.MOTOR_OFF))
+
         factory.fail_open_count = 1
         active_transport = factory.transports[-1]
         active_transport.queue_read_failure(FakeReadFailure.DISCONNECT)
@@ -2185,21 +2189,32 @@ def test_turret_disconnect_clears_tracking_recovers_off_and_remains_usable() -> 
             lambda: (
                 runtime.mediator.turret_state.connection_state
                 is TurretConnectionState.READY
-                and runtime.mediator.turret_state.motor_state is MotorState.OFF
+                and runtime.mediator.turret_state.motor_state is MotorState.ON
             ),
             timeout=2.0,
-            message="Turret did not recover to READY with motors OFF",
+            message="Turret did not recover to READY with motors ON preserved",
         )
         assert len(factory.transports) >= 3
         assert runtime.mediator.selected_target is None
+        assert factory.endpoint.status.motors_on
+        assert len(_executed(factory.endpoint, CommandCode.MOTOR_ON)) == motor_on_before
+        assert len(_executed(factory.endpoint, CommandCode.MOTOR_OFF)) == motor_off_before
 
+        QTest.mouseClick(window.motor_button, Qt.MouseButton.LeftButton)
+        _pump_qt_until(
+            window,
+            application,
+            lambda: runtime.mediator.turret_state.motor_state is MotorState.OFF,
+            timeout=1.0,
+            message="Turret MOTOR_OFF was not usable after reconnect",
+        )
         QTest.mouseClick(window.motor_button, Qt.MouseButton.LeftButton)
         _pump_qt_until(
             window,
             application,
             lambda: runtime.mediator.turret_state.motor_state is MotorState.ON,
             timeout=1.0,
-            message="Turret was not usable after reconnect",
+            message="Turret MOTOR_ON was not usable after reconnect",
         )
     finally:
         if window is not None:

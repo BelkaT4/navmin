@@ -1,3 +1,6 @@
+from dataclasses import replace
+from unittest.mock import patch
+
 import cv2
 import numpy as np
 import pytest
@@ -206,3 +209,96 @@ def test_target_session_carries_maneuver_freeze_across_track_to_reacq_boundary()
         assert reacq_snapshot.memory_freeze_until_frame == 7
     finally:
         session.close()
+
+
+def test_reacq_contrast_split_cannot_update_expected_or_reliable_scale() -> None:
+    detector = CandidateDetectorConfig(
+        threshold_sigma=1.8,
+        min_response=3,
+        max_area_px=3000,
+        adaptive_max_area_ratio=5.0,
+    )
+    initial = _ellipse_frame(160)
+    selection = make_operator_selection(
+        frame_index=0,
+        click_xy=(160, 80),
+        radius_px=80,
+        frame_width=320,
+        frame_height=160,
+    )
+    candidate = detect_local_candidates(initial, selection, config=detector).candidates[0]
+    reference = descriptor_from_candidate(initial, candidate)
+    bank = ReferenceBank(descriptors=[reference])
+    initial_area = float(candidate.area_px)
+    history = [
+        MotionPoint(0, 154.0, 80.0),
+        MotionPoint(1, 157.0, 80.0),
+        MotionPoint(2, 160.0, 80.0),
+    ]
+    frames = [
+        initial,
+        initial,
+        initial,
+        _ellipse_frame(164, scale=1.35),
+        _ellipse_frame(168, scale=1.35),
+        _ellipse_frame(172, scale=1.35),
+    ]
+    config = ReacquisitionConfig(
+        initial_radius_px=90,
+        max_radius_px=150,
+        radius_growth_px_per_frame=10,
+        confirm_frames=2,
+        confirm_window_frames=3,
+        max_frames=3,
+        min_confidence_gap=0.0,
+        max_confirmation_error_px=100,
+        size_update_min_identity=0.0,
+        size_update_min_gap=0.0,
+        expected_area_update_alpha=1.0,
+        size_update_max_step_ratio=10.0,
+    )
+    from navmin.vision.processors.vt11.tracking.scale_continuity import (
+        ReliableScaleAnchor,
+        ScaleContinuityConfig,
+    )
+
+    anchor = ReliableScaleAnchor(
+        initial_area,
+        2,
+        ScaleContinuityConfig(enabled=True),
+    )
+    original_detect = detect_local_candidates
+
+    def contrast_split_only(*args, **kwargs):
+        result = original_detect(*args, **kwargs)
+        return replace(
+            result,
+            candidates=tuple(
+                replace(item, detection_channel="CONTRAST_SPLIT")
+                for item in result.candidates
+            ),
+        )
+
+    with patch(
+        "navmin.vision.processors.vt11.tracking.reacquisition.detect_local_candidates",
+        contrast_split_only,
+    ):
+        result = run_reacquisition(
+            frame_reader=lambda i: (i, frames[i]),
+            frame_count=len(frames),
+            frame_width=320,
+            frame_height=160,
+            lost_frame=2,
+            reference_bank=bank,
+            motion_history=history,
+            detector_config=detector,
+            config=config,
+            initial_expected_area_px=initial_area,
+            reliable_scale_anchor=anchor,
+        )
+
+    assert result.status == "CONFIRMED"
+    assert result.last_expected_area_px == pytest.approx(initial_area)
+    assert anchor.reliable_area_px == pytest.approx(initial_area)
+    assert anchor.reliable_frame == 2
+    assert bank.descriptors[0] is reference

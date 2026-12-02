@@ -22,6 +22,8 @@ from navmin.contracts import (
     ConfigUpdate,
     MotorState,
     MoveRelativeCommand,
+    OperatorControlMode,
+    OperatorMotionSample,
     TargetRef,
     TrackingControlSample,
     TurretControlMode,
@@ -176,6 +178,23 @@ def _tracking_error(
         rate_valid_x=valid_x,
         rate_valid_y=valid_y,
         observation_timestamp_ns=timestamp_ns,
+    )
+
+
+def _operator_motion(
+    *,
+    mode: OperatorControlMode = OperatorControlMode.TRIM,
+    x: float = 0.0,
+    y: float = 0.0,
+    enabled: bool = True,
+    timestamp_ns: int = 10,
+) -> OperatorMotionSample:
+    return OperatorMotionSample(
+        enabled=enabled,
+        mode=mode,
+        velocity_x_deg_s=x,
+        velocity_y_deg_s=y,
+        timestamp_ns=timestamp_ns,
     )
 
 
@@ -465,6 +484,29 @@ def test_hal_dynamic_stm32_config_is_latest_only_during_in_flight_operation() ->
     assert hal.pending_config_revision is None
 
 
+def test_get_status_synchronizes_confirmed_motor_state_without_other_side_effects() -> None:
+    endpoint = FakeStm32Endpoint(configured=True, motors_on=True, motion_active=False)
+    _, hal, _, _, _ = _stack(transport=FakeTransport(endpoint))
+
+    assert hal.motor_state is MotorState.UNKNOWN
+    result = hal.get_status()
+    assert result.response is not None
+    assert result.response.result is ResultCode.OK
+    assert result.response.status is not None
+    assert result.response.status.configured is True
+    assert result.response.status.motion_active is False
+    assert hal.motor_state is MotorState.ON
+
+    endpoint.set_status(motors_on=False)
+    hal.get_status()
+    assert hal.motor_state is MotorState.OFF
+
+    endpoint.queue_response(FakeResponseSpec(result=ResultCode.INTERNAL_ERROR))
+    endpoint.set_status(motors_on=True)
+    hal.get_status()
+    assert hal.motor_state is MotorState.OFF
+
+
 def test_motor_state_changes_only_after_matching_ok() -> None:
     endpoint = FakeStm32Endpoint()
     controller, hal, _, _, _ = _stack(transport=FakeTransport(endpoint))
@@ -528,6 +570,38 @@ def test_axis_pid_prediction_is_p_only_and_ff_is_outside_i_and_d() -> None:
     assert pid.i_term == pytest.approx(1.0)
 
 
+def test_axis_pid_prediction_can_drive_integral_without_entering_derivative() -> None:
+    pid = AxisPid(PidGains(0.0, 1.0, 3.0), output_limit=50.0)
+
+    assert pid.step(
+        1.0,
+        now_s=0.0,
+        proportional_offset=2.0,
+        integral_offset=2.0,
+    ) == 0.0
+    assert pid.step(
+        1.0,
+        now_s=1.0,
+        proportional_offset=2.0,
+        integral_offset=2.0,
+    ) == pytest.approx(3.0)
+    assert pid.i_term == pytest.approx(3.0)
+    assert pid.last_step is not None
+    assert pid.last_step.integral_error == pytest.approx(3.0)
+    assert pid.last_step.d_term == 0.0
+
+    assert pid.step(
+        1.0,
+        now_s=2.0,
+        proportional_offset=-1.0,
+        integral_offset=-1.0,
+    ) == pytest.approx(3.0)
+    assert pid.i_term == pytest.approx(3.0)
+    assert pid.last_step is not None
+    assert pid.last_step.integral_error == 0.0
+    assert pid.last_step.d_term == 0.0
+
+
 def test_axis_pid_full_candidate_saturation_blocks_real_error_windup() -> None:
     pid = AxisPid(PidGains(0.0, 1.0, 0.0), output_limit=5.0)
     pid.step(1.0, now_s=0.0, feed_forward=10.0)
@@ -536,6 +610,27 @@ def test_axis_pid_full_candidate_saturation_blocks_real_error_windup() -> None:
     assert pid.i_term == 0.0
     assert pid.step(-1.0, now_s=2.0, feed_forward=10.0) == 5.0
     assert pid.i_term == pytest.approx(-1.0)
+
+
+def test_axis_pid_anti_windup_uses_integral_error_direction() -> None:
+    pid = AxisPid(PidGains(2.0, 1.0, 0.0), output_limit=1.0)
+
+    assert pid.step(
+        -1.0,
+        now_s=0.0,
+        proportional_offset=2.0,
+        integral_offset=2.0,
+    ) == 1.0
+    assert pid.step(
+        -1.0,
+        now_s=1.0,
+        proportional_offset=2.0,
+        integral_offset=2.0,
+    ) == 1.0
+    assert pid.i_term == 0.0
+    assert pid.last_step is not None
+    assert pid.last_step.integral_error == pytest.approx(1.0)
+    assert pid.last_step.anti_windup_active
 
 
 def test_axis_pid_sums_opposite_sign_pid_and_ff_before_one_final_clamp() -> None:
@@ -875,6 +970,78 @@ def test_controller_applies_valid_prediction_and_velocity_feed_forward() -> None
     assert controller.pid_y.last_step.feed_forward == pytest.approx(-2.0)
 
 
+def test_controller_integral_targets_prediction_point_while_derivative_uses_real_error() -> None:
+    tracking = _tracking_control_config()
+    tracking = replace(
+        tracking,
+        prediction=replace(tracking.prediction, enabled=True),
+    )
+    config = _config(
+        kp_x=0.0,
+        ki_x=1.0,
+        kd_x=2.0,
+        kp_y=0.0,
+        ki_y=0.0,
+        kd_y=0.0,
+        watchdog_ms=2000,
+    )
+    controller, _, _, transport, clock = _stack(
+        config,
+        tracking_control_config=tracking,
+    )
+    _enter_tracking_off(controller, transport)
+    target = _target()
+
+    # The turret is already on the predicted point: real error is exactly the
+    # opposite of the prediction offset. P and I errors must therefore be zero.
+    controller.submit_tracking_control(
+        1,
+        _tracking_error(
+            target,
+            -2.0,
+            target_rate_x=4.0,
+            prediction_x=2.0,
+            valid_x=True,
+        ),
+    )
+    clock.now = 1.0
+    controller.submit_tracking_control(
+        2,
+        _tracking_error(
+            target,
+            -2.0,
+            target_rate_x=4.0,
+            prediction_x=2.0,
+            valid_x=True,
+        ),
+    )
+
+    assert controller.pid_x.i_term == 0.0
+    assert controller.pid_x.last_step is not None
+    assert controller.pid_x.last_step.p_term == 0.0
+    assert controller.pid_x.last_step.integral_error == 0.0
+    assert controller.pid_x.last_step.d_term == 0.0
+
+    # Moving only the prediction point must not produce derivative kick. The
+    # derivative term remains based on the observed (real) tracking error.
+    clock.now = 2.0
+    controller.submit_tracking_control(
+        3,
+        _tracking_error(
+            target,
+            -2.0,
+            target_rate_x=6.0,
+            prediction_x=3.0,
+            valid_x=True,
+        ),
+    )
+
+    assert controller.pid_x.i_term == pytest.approx(1.0)
+    assert controller.pid_x.last_step is not None
+    assert controller.pid_x.last_step.integral_error == pytest.approx(1.0)
+    assert controller.pid_x.last_step.d_term == 0.0
+
+
 def test_invalid_axis_suppresses_prediction_and_ff_but_keeps_pid() -> None:
     tracking = _tracking_control_config()
     tracking = replace(
@@ -905,6 +1072,8 @@ def test_invalid_axis_suppresses_prediction_and_ff_but_keeps_pid() -> None:
     assert controller.pending_motion == AxisVelocitySetpoint(2.0, 0.0, 1)
     assert controller.pid_x.last_step is not None
     assert controller.pid_x.last_step.proportional_offset == 0.0
+    assert controller.pid_x.last_step.integral_offset == 0.0
+    assert controller.pid_x.last_step.integral_error == pytest.approx(1.0)
     assert controller.pid_x.last_step.feed_forward == 0.0
 
 
@@ -1554,3 +1723,286 @@ def test_tracking_velocity_hold_does_not_survive_safety_boundaries(boundary: str
     assert not controller.continue_tracking_motion(2)
     assert controller.flush_pending_motion() is None
     assert len(transport.raw_write_history) == history_start
+
+
+def test_operator_trim_adds_to_tracking_and_survives_tracking_invalidation() -> None:
+    config = _config(
+        kp_x=1.0, ki_x=0.0, kd_x=0.0,
+        kp_y=1.0, ki_y=0.0, kd_y=0.0,
+        max_speed_x=20.0, max_speed_y=20.0, watchdog_ms=1000,
+    )
+    controller, _, _, transport, _ = _stack(config)
+    controller.motor_on()
+    controller.set_control_mode(TurretControlMode.TRACKING)
+    transport.raw_write_history.clear()
+
+    assert not controller.submit_operator_motion(_operator_motion())
+    assert controller.flush_pending_motion() is None
+    transport.raw_write_history.clear()
+
+    assert controller.submit_tracking_control(1, _tracking_error(_target(), 4.0))
+    base = controller.pending_motion
+    assert isinstance(base, AxisVelocitySetpoint)
+    assert base.velocity_x_deg_s == pytest.approx(4.0)
+    controller.flush_pending_motion()
+
+    assert controller.submit_operator_motion(_operator_motion(x=3.0, timestamp_ns=20))
+    combined = controller.pending_motion
+    assert isinstance(combined, AxisVelocitySetpoint)
+    assert combined.velocity_x_deg_s == pytest.approx(7.0)
+    controller.flush_pending_motion()
+
+    assert controller.continue_tracking_motion(2)
+    held = controller.pending_motion
+    assert isinstance(held, AxisVelocitySetpoint)
+    assert held.velocity_x_deg_s == pytest.approx(7.0)
+    controller.flush_pending_motion()
+
+    assert controller.invalidate_tracking_control(3)
+    manual_only = controller.pending_motion
+    assert isinstance(manual_only, AxisVelocitySetpoint)
+    assert manual_only.velocity_x_deg_s == pytest.approx(3.0)
+    controller.flush_pending_motion()
+
+
+def test_operator_trim_final_sum_is_clamped_by_existing_stm32_speed_limit() -> None:
+    config = _config(
+        kp_x=1.0, ki_x=0.0, kd_x=0.0, max_speed_x=5.0, watchdog_ms=1000
+    )
+    controller, _, _, _, _ = _stack(config)
+    controller.motor_on()
+    controller.set_control_mode(TurretControlMode.TRACKING)
+    controller.submit_operator_motion(_operator_motion())
+    controller.flush_pending_motion()
+    controller.submit_operator_motion(_operator_motion(x=4.0, timestamp_ns=20))
+    controller.flush_pending_motion()
+
+    assert controller.submit_tracking_control(1, _tracking_error(_target(), 4.0))
+    pending = controller.pending_motion
+    assert isinstance(pending, AxisVelocitySetpoint)
+    assert pending.velocity_x_deg_s == pytest.approx(5.0)
+
+
+def test_operator_full_suppresses_tracking_pid_and_full_to_trim_waits_for_fresh_sample() -> None:
+    config = _config(
+        kp_x=1.0, ki_x=1.0, kd_x=0.0, max_speed_x=20.0, watchdog_ms=1000
+    )
+    controller, _, _, _, _ = _stack(config)
+    controller.motor_on()
+    controller.set_control_mode(TurretControlMode.TRACKING)
+
+    controller.submit_operator_motion(_operator_motion())
+    controller.flush_pending_motion()
+    controller.submit_tracking_control(1, _tracking_error(_target(), 4.0))
+    controller.flush_pending_motion()
+    assert controller.pid_x.last_step is not None
+
+    assert controller.submit_operator_motion(
+        _operator_motion(mode=OperatorControlMode.FULL, x=6.0, timestamp_ns=20)
+    )
+    full_pending = controller.pending_motion
+    assert isinstance(full_pending, AxisVelocitySetpoint)
+    assert full_pending.velocity_x_deg_s == pytest.approx(6.0)
+    controller.flush_pending_motion()
+    assert controller.pid_x.last_step is None
+
+    assert controller.submit_tracking_control(2, _tracking_error(_target(), 8.0))
+    assert controller.pending_motion is None
+    assert controller.pid_x.last_step is None
+
+    assert controller.submit_operator_motion(
+        _operator_motion(mode=OperatorControlMode.TRIM, x=2.0, timestamp_ns=30)
+    )
+    trim_before_fresh_tracking = controller.pending_motion
+    assert isinstance(trim_before_fresh_tracking, AxisVelocitySetpoint)
+    assert trim_before_fresh_tracking.velocity_x_deg_s == pytest.approx(2.0)
+    controller.flush_pending_motion()
+
+    assert controller.submit_tracking_control(3, _tracking_error(_target(), 3.0))
+    fresh = controller.pending_motion
+    assert isinstance(fresh, AxisVelocitySetpoint)
+    assert fresh.velocity_x_deg_s == pytest.approx(5.0)
+
+
+def test_operator_relative_motion_interrupts_move_relative_and_neutral_stops_once() -> None:
+    controller, _, _, transport, _ = _stack(_config(watchdog_ms=1000))
+    controller.motor_on()
+    transport.raw_write_history.clear()
+
+    controller.submit_move_relative(MoveRelativeCommand(5.0, 0.0))
+    controller.flush_pending_motion()
+    assert decode_request(transport.raw_write_history[-1]).command is CommandCode.MOVE_RELATIVE
+
+    assert not controller.submit_operator_motion(_operator_motion())
+    assert controller.flush_pending_motion() is None
+    assert controller.submit_operator_motion(_operator_motion(x=8.0, timestamp_ns=20))
+    controller.flush_pending_motion()
+    assert decode_request(transport.raw_write_history[-1]).command is CommandCode.SET_VELOCITY
+
+    assert controller.submit_operator_motion(_operator_motion(timestamp_ns=30))
+    zero = controller.pending_motion
+    assert isinstance(zero, AxisVelocitySetpoint)
+    assert zero.velocity_x_deg_s == pytest.approx(0.0)
+    controller.flush_pending_motion()
+    history_after_zero = len(transport.raw_write_history)
+
+    assert not controller.submit_operator_motion(_operator_motion(timestamp_ns=40))
+    assert controller.flush_pending_motion() is None
+    assert len(transport.raw_write_history) == history_after_zero
+
+
+def test_operator_motion_requires_neutral_rearm_after_emergency() -> None:
+    controller, _, _, transport, _ = _stack(_config(watchdog_ms=1000))
+    controller.motor_on()
+    controller.submit_operator_motion(_operator_motion())
+    controller.submit_operator_motion(_operator_motion(x=7.0, timestamp_ns=20))
+    controller.flush_pending_motion()
+
+    controller.emergency_stop()
+    transport.raw_write_history.clear()
+
+    assert not controller.submit_operator_motion(_operator_motion(x=7.0, timestamp_ns=30))
+    assert controller.flush_pending_motion() is None
+    assert transport.raw_write_history == []
+
+    assert not controller.submit_operator_motion(_operator_motion(timestamp_ns=40))
+    assert controller.flush_pending_motion() is None
+    assert controller.submit_operator_motion(_operator_motion(x=7.0, timestamp_ns=50))
+    controller.flush_pending_motion()
+    assert decode_request(transport.raw_write_history[-1]).command is CommandCode.SET_VELOCITY
+
+def test_operator_motion_does_not_send_velocity_while_motor_is_off() -> None:
+    controller, _, _, transport, _ = _stack(_config(watchdog_ms=1000))
+    controller.motor_off()
+    transport.raw_write_history.clear()
+
+    assert not controller.submit_operator_motion(_operator_motion())
+    assert not controller.submit_operator_motion(
+        _operator_motion(x=9.0, timestamp_ns=20)
+    )
+    assert controller.flush_pending_motion() is None
+    assert transport.raw_write_history == []
+
+    controller.motor_on()
+    transport.raw_write_history.clear()
+
+    assert not controller.submit_operator_motion(
+        _operator_motion(x=9.0, timestamp_ns=30)
+    )
+    assert controller.flush_pending_motion() is None
+    assert not controller.submit_operator_motion(_operator_motion(timestamp_ns=40))
+    assert controller.submit_operator_motion(
+        _operator_motion(x=9.0, timestamp_ns=50)
+    )
+    controller.flush_pending_motion()
+    assert decode_request(transport.raw_write_history[-1]).command is CommandCode.SET_VELOCITY
+
+def test_tracking_invalidation_with_neutral_trim_sends_one_zero() -> None:
+    config = _config(
+        kp_x=1.0, ki_x=0.0, kd_x=0.0, max_speed_x=20.0, watchdog_ms=1000
+    )
+    controller, _, _, transport, _ = _stack(config)
+    controller.motor_on()
+    controller.set_control_mode(TurretControlMode.TRACKING)
+    transport.raw_write_history.clear()
+
+    assert not controller.submit_operator_motion(_operator_motion())
+    assert controller.submit_tracking_control(1, _tracking_error(_target(), 4.0))
+    controller.flush_pending_motion()
+    history_start = len(transport.raw_write_history)
+
+    assert controller.invalidate_tracking_control(2)
+    zero = controller.pending_motion
+    assert isinstance(zero, AxisVelocitySetpoint)
+    assert zero.velocity_x_deg_s == pytest.approx(0.0)
+    assert zero.velocity_y_deg_s == pytest.approx(0.0)
+    controller.flush_pending_motion()
+    assert len(transport.raw_write_history) == history_start + 1
+
+    assert not controller.submit_operator_motion(_operator_motion(timestamp_ns=30))
+    assert controller.flush_pending_motion() is None
+    assert len(transport.raw_write_history) == history_start + 1
+
+
+def test_full_mode_keeps_manual_velocity_after_tracking_invalidation() -> None:
+    controller, _, _, _, _ = _stack(_config(watchdog_ms=1000))
+    controller.motor_on()
+    controller.set_control_mode(TurretControlMode.TRACKING)
+
+    # Startup/re-enable requires one neutral sample before motion is armed.
+    assert controller.submit_operator_motion(
+        _operator_motion(mode=OperatorControlMode.FULL)
+    )
+    controller.flush_pending_motion()
+    assert controller.submit_operator_motion(
+        _operator_motion(mode=OperatorControlMode.FULL, x=6.0, timestamp_ns=20)
+    )
+    controller.flush_pending_motion()
+
+    assert controller.submit_tracking_control(1, _tracking_error(_target(), 8.0))
+    assert controller.pending_motion is None
+
+    assert controller.invalidate_tracking_control(2)
+    manual = controller.pending_motion
+    assert isinstance(manual, AxisVelocitySetpoint)
+    assert manual.velocity_x_deg_s == pytest.approx(6.0)
+
+def test_operator_input_state_events_cover_stale_and_neutral_rearm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[dict[str, object]] = []
+
+    def capture_event(_logger, event_name: str, **fields: object) -> None:
+        if event_name == "OPERATOR_INPUT_STATE":
+            events.append(fields)
+
+    monkeypatch.setattr("navmin.turret.controller.emit_event", capture_event)
+    controller, _, _, _, _ = _stack(_config(watchdog_ms=1000))
+    controller.motor_on()
+
+    assert not controller.submit_operator_motion(_operator_motion(timestamp_ns=10))
+    assert controller.submit_operator_motion(_operator_motion(x=3.0, timestamp_ns=20))
+    controller.flush_pending_motion()
+    assert controller.mark_operator_input_stale(30)
+    controller.flush_pending_motion()
+    assert not controller.submit_operator_motion(
+        _operator_motion(x=3.0, timestamp_ns=40)
+    )
+    assert not controller.submit_operator_motion(_operator_motion(timestamp_ns=50))
+
+    assert [event["state"] for event in events] == ["armed", "stale", "armed"]
+    assert [event["event_monotonic_ns"] for event in events] == [10, 30, 50]
+    assert events[1]["reason"] == "input_timeout"
+    assert events[1]["manual_active"] is True
+    assert events[2]["reason"] == "neutral_observed"
+
+
+def test_stale_trim_input_removes_only_manual_correction_and_requires_rearm() -> None:
+    config = _config(
+        kp_x=1.0, ki_x=0.0, kd_x=0.0, max_speed_x=20.0, watchdog_ms=1000
+    )
+    controller, _, _, _, _ = _stack(config)
+    controller.motor_on()
+    controller.set_control_mode(TurretControlMode.TRACKING)
+
+    assert not controller.submit_operator_motion(_operator_motion())
+    assert controller.submit_tracking_control(1, _tracking_error(_target(), 4.0))
+    controller.flush_pending_motion()
+    assert controller.submit_operator_motion(_operator_motion(x=3.0, timestamp_ns=20))
+    controller.flush_pending_motion()
+
+    assert controller.mark_operator_input_stale(30)
+    auto_only = controller.pending_motion
+    assert isinstance(auto_only, AxisVelocitySetpoint)
+    assert auto_only.velocity_x_deg_s == pytest.approx(4.0)
+    controller.flush_pending_motion()
+
+    # Held input after a stale boundary is ignored until neutral is observed.
+    assert not controller.submit_operator_motion(_operator_motion(x=3.0, timestamp_ns=40))
+    assert controller.flush_pending_motion() is None
+    assert not controller.submit_operator_motion(_operator_motion(timestamp_ns=50))
+    assert controller.flush_pending_motion() is None
+    assert controller.submit_operator_motion(_operator_motion(x=3.0, timestamp_ns=60))
+    resumed = controller.pending_motion
+    assert isinstance(resumed, AxisVelocitySetpoint)
+    assert resumed.velocity_x_deg_s == pytest.approx(7.0)

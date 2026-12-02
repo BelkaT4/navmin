@@ -238,8 +238,115 @@ class TurretConfig:
     emulate_stm32: bool
 
 
+class InputBindingKind(Enum):
+    KEYBOARD_KEY = "keyboard-key"
+    MOUSE_BUTTON = "mouse-button"
+    JOYSTICK_BUTTON = "joystick-button"
+    JOYSTICK_AXIS = "joystick-axis"
+    JOYSTICK_HAT = "joystick-hat"
+
+
+class AxisDirection(Enum):
+    NEGATIVE = "negative"
+    POSITIVE = "positive"
+
+
+class HatDirection(Enum):
+    LEFT = "left"
+    RIGHT = "right"
+    UP = "up"
+    DOWN = "down"
+
+
+@dataclass(frozen=True)
+class KeyboardKeyBindingConfig:
+    key: str
+    kind: InputBindingKind = InputBindingKind.KEYBOARD_KEY
+
+
+@dataclass(frozen=True)
+class MouseButtonBindingConfig:
+    button: str
+    kind: InputBindingKind = InputBindingKind.MOUSE_BUTTON
+
+
+@dataclass(frozen=True)
+class JoystickButtonBindingConfig:
+    device_guid: str
+    device_name: str
+    button: int
+    kind: InputBindingKind = InputBindingKind.JOYSTICK_BUTTON
+
+
+@dataclass(frozen=True)
+class JoystickAxisBindingConfig:
+    device_guid: str
+    device_name: str
+    axis: int
+    direction: AxisDirection
+    kind: InputBindingKind = InputBindingKind.JOYSTICK_AXIS
+
+
+@dataclass(frozen=True)
+class JoystickHatBindingConfig:
+    device_guid: str
+    device_name: str
+    hat: int
+    direction: HatDirection
+    kind: InputBindingKind = InputBindingKind.JOYSTICK_HAT
+
+
+type InputBindingConfig = (
+    KeyboardKeyBindingConfig
+    | MouseButtonBindingConfig
+    | JoystickButtonBindingConfig
+    | JoystickAxisBindingConfig
+    | JoystickHatBindingConfig
+)
+
+
+@dataclass(frozen=True)
+class InputActionBindingsConfig:
+    binding_1: InputBindingConfig | None = None
+    binding_2: InputBindingConfig | None = None
+
+
+@dataclass(frozen=True)
+class InputBindingsConfig:
+    left: InputActionBindingsConfig = InputActionBindingsConfig(
+        binding_1=KeyboardKeyBindingConfig("A")
+    )
+    right: InputActionBindingsConfig = InputActionBindingsConfig(
+        binding_1=KeyboardKeyBindingConfig("D")
+    )
+    up: InputActionBindingsConfig = InputActionBindingsConfig(
+        binding_1=KeyboardKeyBindingConfig("W")
+    )
+    down: InputActionBindingsConfig = InputActionBindingsConfig(
+        binding_1=KeyboardKeyBindingConfig("S")
+    )
+    toggle_control_mode: InputActionBindingsConfig = InputActionBindingsConfig(
+        binding_1=KeyboardKeyBindingConfig("M")
+    )
+    crosshair_action: InputActionBindingsConfig = InputActionBindingsConfig(
+        binding_1=KeyboardKeyBindingConfig("Space")
+    )
+
+
+@dataclass(frozen=True)
+class OperatorInputConfig:
+    enabled: bool = False
+    deadzone: float = 0.10
+    full_max_speed_x_deg_s: float = 50.0
+    full_max_speed_y_deg_s: float = 50.0
+    trim_max_speed_x_deg_s: float = 10.0
+    trim_max_speed_y_deg_s: float = 10.0
+    bindings: InputBindingsConfig = InputBindingsConfig()
+
+
 @dataclass(frozen=True)
 class Vt11UiConfig:
+    experimental_rev6: bool = True
     low_light_blur_mode: bool = False
     auto_select_candidate_on_first_click: bool = False
     candidate_click_tolerance_px: int = 15
@@ -252,6 +359,7 @@ class UiConfig:
     show_stereo_right_diagnostics: bool
     show_stereo_right_camera: bool
     vt11: Vt11UiConfig = Vt11UiConfig()
+    input: OperatorInputConfig = OperatorInputConfig()
 
 
 @dataclass(frozen=True)
@@ -304,7 +412,7 @@ def config_apply_policy(path: str) -> ConfigApplyPolicy | None:
     ``None`` deliberately means that Stage 2 does not invent a policy for that
     field. Owners may only act on policy once the architecture defines it.
     """
-    if path in _DYNAMIC_EXACT_PATHS:
+    if path in _DYNAMIC_EXACT_PATHS or path.startswith("ui.input."):
         return ConfigApplyPolicy.DYNAMIC
 
     parts = path.split(".")
@@ -407,13 +515,25 @@ __all__ = [
     "AimingConfig",
     "AppConfig",
     "AxesConfig",
+    "AxisDirection",
     "AxisMechanicsConfig",
     "CameraConfig",
     "CameraSourceConfig",
     "CamerasConfig",
     "ConfigApplyPolicy",
     "FeedForwardConfig",
+    "HatDirection",
     "ImuConfig",
+    "InputActionBindingsConfig",
+    "InputBindingConfig",
+    "InputBindingKind",
+    "InputBindingsConfig",
+    "JoystickAxisBindingConfig",
+    "JoystickButtonBindingConfig",
+    "JoystickHatBindingConfig",
+    "KeyboardKeyBindingConfig",
+    "MouseButtonBindingConfig",
+    "OperatorInputConfig",
     "PidControllerConfig",
     "PlatformMotionConfig",
     "PredictionConfig",

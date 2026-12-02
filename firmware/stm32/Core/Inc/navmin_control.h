@@ -56,6 +56,12 @@ typedef struct {
     uint32_t last_velocity_setpoint_ms;
 } navmin_control_t;
 
+typedef struct {
+    bool configured;
+    bool motors_on;
+    bool motion_active;
+} navmin_control_status_t;
+
 void navmin_control_init(
     navmin_control_t *control,
     navmin_control_hardware_t hardware
@@ -72,6 +78,11 @@ navmin_result_code_t navmin_control_execute_command(
 void navmin_control_tick(navmin_control_t *control, uint32_t now_ms);
 
 void navmin_control_emergency_stop(void *context);
+
+bool navmin_control_get_status(
+    navmin_control_t *control,
+    navmin_control_status_t *status
+);
 
 navmin_protocol_executor_t navmin_control_protocol_executor(navmin_control_t *control);
 

@@ -22,6 +22,7 @@ from navmin.turret.protocol import (
     SetBaudratePayload,
     SetConfigPayload,
     SetVelocityPayload,
+    TurretStatus,
     UnsupportedCommandCodeError,
     UnsupportedResultCodeError,
     crc16_modbus,
@@ -57,6 +58,7 @@ def test_crc16_modbus_known_vector() -> None:
     ("protocol_request", "expected_hex"),
     [
         (ProtocolRequest(0x1234, CommandCode.PING), "aa5508341202ceeb"),
+        (ProtocolRequest(1, CommandCode.GET_STATUS), "aa55080100031385"),
         (
             ProtocolRequest(
                 1,
@@ -92,10 +94,70 @@ def test_response_wire_layout_matches_protocol() -> None:
     assert decode_response(raw) == response
 
 
+def test_get_status_response_wire_layout_roundtrips_typed_status() -> None:
+    response = ProtocolResponse(
+        0x1234,
+        CommandCode.GET_STATUS,
+        ResultCode.OK,
+        status=TurretStatus(motors_on=True, configured=True, motion_active=True),
+    )
+
+    raw = encode_response(response)
+
+    assert raw.hex() == "aa550a341203000705cf"
+    assert decode_response(raw) == response
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        ProtocolResponse(1, CommandCode.GET_STATUS, ResultCode.INTERNAL_ERROR),
+        ProtocolResponse(1, CommandCode.PING, ResultCode.OK),
+    ],
+)
+def test_non_status_response_rejects_payload(response) -> None:
+    raw = bytearray(encode_response(response))
+    raw[2] += 1
+    raw[-2:-2] = b"\x01"
+    raw[-2:] = pack("<H", crc16_modbus(raw[2:-2]))
+
+    with pytest.raises(FrameFormatError, match="only allowed"):
+        decode_response(raw)
+
+
+def test_protocol_response_requires_typed_status_only_for_successful_get_status() -> None:
+    with pytest.raises(PayloadFormatError, match="requires TurretStatus"):
+        ProtocolResponse(1, CommandCode.GET_STATUS, ResultCode.OK)
+    with pytest.raises(PayloadFormatError, match="only valid"):
+        ProtocolResponse(
+            1,
+            CommandCode.PING,
+            ResultCode.OK,
+            status=TurretStatus(False, False, False),
+        )
+    with pytest.raises(ProtocolValueError, match="motors_on must be a boolean"):
+        TurretStatus(motors_on=1, configured=False, motion_active=False)
+
+
+def test_get_status_ok_requires_exact_one_byte_known_flags() -> None:
+    no_payload = _raw_frame(
+        bytes((9, 0, 0, CommandCode.GET_STATUS, ResultCode.OK))
+    )
+    unknown_flags = _raw_frame(
+        bytes((10, 0, 0, CommandCode.GET_STATUS, ResultCode.OK, 0x80))
+    )
+
+    with pytest.raises(FrameFormatError, match="must be 1 byte"):
+        decode_response(no_payload)
+    with pytest.raises(FrameFormatError, match="unknown status flags"):
+        decode_response(unknown_flags)
+
+
 @pytest.mark.parametrize(
     "protocol_request",
     [
         ProtocolRequest(0, CommandCode.PING),
+        ProtocolRequest(8, CommandCode.GET_STATUS),
         ProtocolRequest(
             1,
             CommandCode.SET_CONFIG,
@@ -210,10 +272,10 @@ def test_malformed_payload_length_is_rejected_after_valid_frame_crc() -> None:
         decode_request(raw)
 
 
-def test_nonempty_v1_response_events_are_rejected() -> None:
+def test_non_status_response_payload_is_rejected() -> None:
     raw = _raw_frame(bytes((10, 0, 0, CommandCode.PING, ResultCode.OK, 0x01)))
 
-    with pytest.raises(FrameFormatError, match="EVENTS"):
+    with pytest.raises(FrameFormatError, match="only allowed"):
         decode_response(raw)
 
 
@@ -235,6 +297,75 @@ def test_fake_transport_success_uses_real_encoded_frames() -> None:
     assert response == ProtocolResponse(0, CommandCode.PING, ResultCode.OK)
     assert endpoint.raw_request_history == [raw_request]
     assert endpoint.request_history == [request]
+
+
+def test_fake_endpoint_get_status_reports_state_and_exact_retry_replays_snapshot() -> None:
+    endpoint = FakeStm32Endpoint(configured=True, motors_on=True, motion_active=True)
+    transport = FakeTransport(endpoint)
+    raw = encode_request(ProtocolRequest(0, CommandCode.GET_STATUS))
+    transport.open()
+
+    transport.write_frame(raw, 0.1)
+    first_raw = transport.read_frame(0.1)
+    first = decode_response(first_raw)
+    assert first.status == TurretStatus(True, True, True)
+
+    endpoint.set_status(motion_active=False)
+    transport.write_frame(raw, 0.1)
+    retry_raw = transport.read_frame(0.1)
+
+    assert retry_raw == first_raw
+    assert decode_response(retry_raw).status == TurretStatus(True, True, True)
+    assert len(endpoint.executed_request_history) == 1
+
+
+def test_fake_endpoint_tracks_status_from_successful_control_commands() -> None:
+    endpoint = FakeStm32Endpoint()
+    transport = FakeTransport(endpoint)
+    transport.open()
+
+    requests = [
+        ProtocolRequest(0, CommandCode.SET_CONFIG, SetConfigPayload(1, 1, 1, 1, 1)),
+        ProtocolRequest(1, CommandCode.MOTOR_ON),
+        ProtocolRequest(
+            2,
+            CommandCode.SET_VELOCITY,
+            SetVelocityPayload(10, 0),
+        ),
+        ProtocolRequest(3, CommandCode.EMERGENCY_STOP),
+        ProtocolRequest(4, CommandCode.MOTOR_OFF),
+    ]
+    expected = [
+        TurretStatus(False, True, False),
+        TurretStatus(True, True, False),
+        TurretStatus(True, True, True),
+        TurretStatus(True, True, False),
+        TurretStatus(False, True, False),
+    ]
+
+    for request, status in zip(requests, expected, strict=True):
+        transport.write_frame(encode_request(request), 0.1)
+        assert decode_response(transport.read_frame(0.1)).result is ResultCode.OK
+        assert endpoint.status == status
+
+
+def test_fake_endpoint_baudrate_gate_depends_on_motion_not_motor_power() -> None:
+    stopped_on = FakeStm32Endpoint(baudrate=9600, motors_on=True, motion_active=False)
+    stopped_transport = FakeTransport(stopped_on, baudrate=9600)
+    stopped_transport.open()
+    request = ProtocolRequest(0, CommandCode.SET_BAUDRATE, SetBaudratePayload(115200))
+    stopped_transport.write_frame(encode_request(request), 0.1)
+    response = decode_response(stopped_transport.read_frame(0.1))
+    assert response.result is ResultCode.OK
+    assert stopped_on.baudrate == 115200
+
+    moving = FakeStm32Endpoint(baudrate=9600, motors_on=True, motion_active=True)
+    moving_transport = FakeTransport(moving, baudrate=9600)
+    moving_transport.open()
+    moving_transport.write_frame(encode_request(request), 0.1)
+    response = decode_response(moving_transport.read_frame(0.1))
+    assert response.result is ResultCode.INVALID_STATE
+    assert moving.baudrate == 9600
 
 
 def test_fake_transport_timeout_is_a_physical_transport_error() -> None:

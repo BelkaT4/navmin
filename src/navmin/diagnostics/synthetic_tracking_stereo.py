@@ -18,12 +18,15 @@ from navmin.calibration import load_stereo_calibration
 from navmin.contracts import (
     CameraRole,
     FramePacket,
+    FrameSourceTimestamp,
+    FrameTimestampSource,
     TargetAcquired,
     TargetRef,
     TargetSelectionRequest,
     TargetTrackingEnded,
 )
 from navmin.vision.processors.vt11.processor import Vt11VisionProcessor
+from navmin.vision.processors.vt11.runtime_config import Vt11RuntimeSettings
 from navmin.vision.stereo_distance import (
     StereoDistanceEstimate,
     StereoSgbmSettings,
@@ -65,6 +68,7 @@ class SyntheticTrackingStereoDistanceSample:
 @dataclass(frozen=True, slots=True)
 class SyntheticTrackingStereoResult:
     status: str
+    experimental_rev6: bool
     fps: int
     frames: int
     duration_s: float
@@ -86,6 +90,7 @@ def run_synthetic_tracking_stereo_diagnostic(
     frame_count: int | None = None,
     selection_frame: int = 8,
     distance_stride: int = 100,
+    experimental_rev6: bool = False,
 ) -> SyntheticTrackingStereoResult:
     """Exercise exact pairing, target association, and distance end-to-end.
 
@@ -116,6 +121,9 @@ def run_synthetic_tracking_stereo_diagnostic(
     clock = _StereoSimulationClock()
     processor = Vt11VisionProcessor(
         profile_name="day",
+        runtime_settings=Vt11RuntimeSettings(
+            experimental_rev6=experimental_rev6
+        ),
         duration_clock_ns=clock.nanoseconds,
         history_clock_ns=clock.nanoseconds,
     )
@@ -153,6 +161,10 @@ def run_synthetic_tracking_stereo_diagnostic(
             capture_id=frame_set.capture_id,
             receive_timestamp_ns=timestamp_ns,
             image=frame_set.stereo_left,
+            source_timestamp=FrameSourceTimestamp(
+                source=FrameTimestampSource.RECEIVE_TIME,
+                timestamp_ns=timestamp_ns,
+            ),
         )
         right_packet = FramePacket(
             camera=CameraRole.STEREO_RIGHT,
@@ -161,6 +173,10 @@ def run_synthetic_tracking_stereo_diagnostic(
             capture_id=frame_set.capture_id,
             receive_timestamp_ns=timestamp_ns,
             image=frame_set.stereo_right,
+            source_timestamp=FrameSourceTimestamp(
+                source=FrameTimestampSource.RECEIVE_TIME,
+                timestamp_ns=timestamp_ns,
+            ),
         )
         output = processor.process(left_packet)
 
@@ -253,6 +269,7 @@ def run_synthetic_tracking_stereo_diagnostic(
 
     return SyntheticTrackingStereoResult(
         status=status,
+        experimental_rev6=experimental_rev6,
         fps=world.fps,
         frames=total_frames,
         duration_s=total_frames / world.fps,

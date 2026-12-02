@@ -30,6 +30,8 @@ def _clamp(value: float, limit: float) -> float:
 class PidStepDiagnostics:
     real_error: float
     proportional_offset: float
+    integral_offset: float
+    integral_error: float
     p_term: float
     i_term: float
     d_term: float
@@ -138,6 +140,7 @@ class AxisPid:
         *,
         now_s: float,
         proportional_offset: float = 0.0,
+        integral_offset: float = 0.0,
         feed_forward: float = 0.0,
     ) -> float:
         error_value = _require_nonnegative_or_signed_finite(
@@ -147,6 +150,12 @@ class AxisPid:
         offset = _require_nonnegative_or_signed_finite(
             proportional_offset, name="proportional_offset"
         )
+        i_offset = _require_nonnegative_or_signed_finite(
+            integral_offset, name="integral_offset"
+        )
+        integral_error = error_value + i_offset
+        # Prediction may shift the P/I setpoint. D intentionally remains on the
+        # observed error below so prediction changes cannot create derivative kick.
         ff_term = _require_nonnegative_or_signed_finite(
             feed_forward, name="feed_forward"
         )
@@ -161,6 +170,8 @@ class AxisPid:
             self._last_step = PidStepDiagnostics(
                 real_error=error_value,
                 proportional_offset=offset,
+                integral_offset=i_offset,
+                integral_error=integral_error,
                 p_term=p_term,
                 i_term=0.0,
                 d_term=0.0,
@@ -180,16 +191,16 @@ class AxisPid:
         else:
             d_term = self._gains.kd * (error_value - self._previous_error) / dt
             candidate_i = _clamp(
-                self._i_term + self._gains.ki * error_value * dt,
+                self._i_term + self._gains.ki * integral_error * dt,
                 min(self._integral_limit, self._output_limit),
             )
 
         candidate_output = p_term + candidate_i + d_term + ff_term
         drives_positive_saturation = (
-            candidate_output > self._output_limit and error_value > 0
+            candidate_output > self._output_limit and integral_error > 0
         )
         drives_negative_saturation = (
-            candidate_output < -self._output_limit and error_value < 0
+            candidate_output < -self._output_limit and integral_error < 0
         )
         anti_windup_active = drives_positive_saturation or drives_negative_saturation
         integrator_updated = not anti_windup_active
@@ -201,6 +212,8 @@ class AxisPid:
         self._last_step = PidStepDiagnostics(
             real_error=error_value,
             proportional_offset=offset,
+            integral_offset=i_offset,
+            integral_error=integral_error,
             p_term=p_term,
             i_term=self._i_term,
             d_term=d_term,

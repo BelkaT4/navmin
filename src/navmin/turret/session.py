@@ -192,6 +192,7 @@ class TurretSession:
         self._emergency_active = False
         self._normal_traffic_blocked = False
         self._inter_request_delay_pending = False
+        self._last_successful_exchange_monotonic_s: float | None = None
 
     @property
     def next_request_id(self) -> int:
@@ -209,6 +210,18 @@ class TurretSession:
     @property
     def physical_attempt_in_flight(self) -> bool:
         return self._attempt_in_flight
+
+    @property
+    def last_successful_exchange_monotonic_s(self) -> float | None:
+        """Monotonic timestamp of the latest matching decoded response."""
+        return self._last_successful_exchange_monotonic_s
+
+    def successful_exchange_idle_seconds(self) -> float | None:
+        """Return idle time since the latest successful UART exchange."""
+        last = self._last_successful_exchange_monotonic_s
+        if last is None:
+            return None
+        return max(0.0, self._clock() - last)
 
     def transact(
         self,
@@ -302,10 +315,14 @@ class TurretSession:
         finally:
             self._transaction_active = False
 
+    def get_status(self) -> SessionResult:
+        """Read the current STM32 status through the ordinary transaction path."""
+        return self.transact(CommandCode.GET_STATUS)
+
     def set_baudrate(self, baudrate: int) -> ProtocolResponse:
         """Perform controlled SET_BAUDRATE with bounded old/new uncertainty recovery.
 
-        Precondition: the caller has already confirmed that STM32 motors are OFF.
+        Precondition: the caller has already confirmed that STM32 motion is stopped.
         """
         self._require_normal_available()
         if baudrate not in SUPPORTED_BAUDRATES:
@@ -596,6 +613,7 @@ class TurretSession:
                     continue
 
                 self._inter_request_delay_pending = True
+                self._last_successful_exchange_monotonic_s = self._clock()
                 self._log_uart_terminal(
                     transaction,
                     attempt=attempt,
@@ -634,7 +652,15 @@ class TurretSession:
             command_type=transaction.request.command.name,
             rx_monotonic_ns=rx_ns,
             response_code=None if response is None else response.result.name,
-            response_payload=None,
+            response_payload=(
+                None
+                if response is None or response.status is None
+                else {
+                    "motors_on": response.status.motors_on,
+                    "configured": response.status.configured,
+                    "motion_active": response.status.motion_active,
+                }
+            ),
             crc_valid=crc_valid,
             transaction_result=transaction_result,
             round_trip_ms=max(0.0, (rx_ns - tx_ns) / 1_000_000.0),

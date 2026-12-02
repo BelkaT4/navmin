@@ -30,10 +30,11 @@ LOGGER = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class VisionProcessorSelection:
-    """Runtime-selectable Vision backend and one explicit backend profile."""
+    """Runtime-selectable Vision backend, profile, and reset-bound VT11 features."""
 
     class_name: str
     profile_name: str
+    experimental_rev6: bool = False
 
     def __post_init__(self) -> None:
         profiles = VISION_PROCESSOR_PROFILES.get(self.class_name)
@@ -44,6 +45,13 @@ class VisionProcessorSelection:
             raise ValueError(
                 f"{self.class_name} profile must be one of: {expected}"
             )
+        if not isinstance(self.experimental_rev6, bool):
+            raise TypeError("experimental_rev6 must be bool")
+        if self.experimental_rev6 and not (
+            self.class_name == VT11_VISION_PROCESSOR_CLASS
+            and self.profile_name == "day"
+        ):
+            raise ValueError("experimental_rev6 is only valid for VT11 DAY")
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,11 +133,20 @@ def default_vision_processor_selection(class_name: str) -> VisionProcessorSelect
     if class_name == DEFAULT_VISION_PROCESSOR_CLASS:
         return VisionProcessorSelection(class_name, "default")
     if class_name == VT11_VISION_PROCESSOR_CLASS:
-        from .processors.vt11.settings import VT11_PROFILE
+        from .processors.vt11.settings import (
+            VT11_EXPERIMENTAL_REV6,
+            VT11_PROFILE,
+        )
 
         if VT11_PROFILE not in VT11_PROFILES:
             raise ValueError("VT11_PROFILE must be 'day' or 'thermal'")
-        return VisionProcessorSelection(class_name, VT11_PROFILE)
+        return VisionProcessorSelection(
+            class_name,
+            VT11_PROFILE,
+            experimental_rev6=(
+                VT11_EXPERIMENTAL_REV6 if VT11_PROFILE == "day" else False
+            ),
+        )
     raise ValueError(f"unsupported VisionProcessor class in this checkpoint: {class_name}")
 
 
@@ -144,12 +161,17 @@ def create_vision_processor(
     class_name: str = DEFAULT_VISION_PROCESSOR_CLASS,
     *,
     profile_name: str | None = None,
+    experimental_rev6: bool = False,
 ) -> VisionProcessor:
     """Create one processor from the same typed runtime selection used by UI."""
     selection = (
         default_vision_processor_selection(class_name)
         if profile_name is None
-        else VisionProcessorSelection(class_name, profile_name)
+        else VisionProcessorSelection(
+            class_name,
+            profile_name,
+            experimental_rev6=experimental_rev6,
+        )
     )
     if selection.class_name == DEFAULT_VISION_PROCESSOR_CLASS:
         from .processors import Legacy14VisionProcessor
@@ -159,11 +181,18 @@ def create_vision_processor(
         return processor
 
     from .processors.vt11 import Vt11VisionProcessor
+    from .processors.vt11.runtime_config import Vt11RuntimeSettings
 
-    processor = Vt11VisionProcessor(profile_name=selection.profile_name)
+    processor = Vt11VisionProcessor(
+        profile_name=selection.profile_name,
+        runtime_settings=Vt11RuntimeSettings(
+            experimental_rev6=selection.experimental_rev6
+        ),
+    )
     LOGGER.info(
-        "Vision processor: Vt11VisionProcessor profile=%s",
-        processor.settings_snapshot.profile,
+        "Vision processor: Vt11VisionProcessor profile=%s experimental_rev6=%s",
+        selection.profile_name,
+        selection.experimental_rev6,
     )
     return processor
 
@@ -174,6 +203,7 @@ def create_selected_vision_processor(selection: VisionProcessorSelection) -> Vis
     return create_vision_processor(
         selection.class_name,
         profile_name=selection.profile_name,
+        experimental_rev6=selection.experimental_rev6,
     )
 
 

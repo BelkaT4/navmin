@@ -20,6 +20,8 @@ from navmin.contracts import (
     CameraRay,
     CameraRole,
     FramePacket,
+    FrameSourceTimestamp,
+    FrameTimestampSource,
     TargetAcquired,
     TargetRef,
     TargetSelectionRequest,
@@ -34,6 +36,7 @@ from navmin.turret.hal import TurretHal
 from navmin.turret.session import TurretSession
 from navmin.turret.simulator import FakeTransport
 from navmin.vision.processors.vt11.processor import Vt11VisionProcessor
+from navmin.vision.processors.vt11.runtime_config import Vt11RuntimeSettings
 
 from .synthetic_tracking_calibration import synthetic_tracking_stereo_calibration
 from .synthetic_tracking_turret import (
@@ -136,6 +139,7 @@ class SyntheticClosedLoopPhaseSummary:
 @dataclass(frozen=True, slots=True)
 class SyntheticClosedLoopResult:
     status: str
+    experimental_rev6: bool
     fps: int
     frames: int
     duration_s: float
@@ -201,6 +205,7 @@ def run_synthetic_tracking_closed_loop(
     frame_count: int | None = None,
     selection_frame: int = 8,
     sample_stride: int = 1,
+    experimental_rev6: bool = False,
 ) -> SyntheticClosedLoopResult:
     """Run one deterministic headless closed-loop tracking diagnostic."""
     config = load_config(config_path)
@@ -252,6 +257,9 @@ def run_synthetic_tracking_closed_loop(
     simulation = SyntheticTrackingSimulation(world, plant)
     processor = Vt11VisionProcessor(
         profile_name="day",
+        runtime_settings=Vt11RuntimeSettings(
+            experimental_rev6=experimental_rev6
+        ),
         duration_clock_ns=clock.nanoseconds,
         history_clock_ns=clock.nanoseconds,
     )
@@ -281,6 +289,10 @@ def run_synthetic_tracking_closed_loop(
             capture_id=frame_set.capture_id,
             receive_timestamp_ns=clock.nanoseconds(),
             image=frame_set.image(camera),
+            source_timestamp=FrameSourceTimestamp(
+                source=FrameTimestampSource.RECEIVE_TIME,
+                timestamp_ns=clock.nanoseconds(),
+            ),
         )
         output = processor.process(packet)
 
@@ -417,6 +429,7 @@ def run_synthetic_tracking_closed_loop(
     )
     return SyntheticClosedLoopResult(
         status="COMPLETE",
+        experimental_rev6=experimental_rev6,
         fps=world.fps,
         frames=total_frames,
         duration_s=total_frames / world.fps,

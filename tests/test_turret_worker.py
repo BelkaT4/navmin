@@ -22,6 +22,8 @@ from navmin.contracts import (
     ConfigUpdate,
     MotorState,
     MoveRelativeCommand,
+    OperatorControlMode,
+    OperatorMotionSample,
     TargetRef,
     TrackingControlSample,
     TurretConnectionState,
@@ -233,7 +235,7 @@ def test_startup_recovery_order_ready_state_and_no_automatic_motor_on() -> None:
         commands = [request.command for request in endpoint.request_history]
         assert commands == [
             CommandCode.EMERGENCY_STOP,
-            CommandCode.MOTOR_OFF,
+            CommandCode.GET_STATUS,
             CommandCode.SET_BAUDRATE,
             CommandCode.SET_CONFIG,
         ]
@@ -255,6 +257,151 @@ def test_startup_recovery_order_ready_state_and_no_automatic_motor_on() -> None:
     assert stopped.max_speed_x_deg_s is None
     assert stopped.acceleration_y_deg_s2 is None
     assert factory.transports[-1].is_open is False
+
+
+def test_startup_preserves_physical_motor_on_state_without_power_command() -> None:
+    endpoint = FakeStm32Endpoint(motors_on=True, configured=True)
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+
+    worker.start()
+    try:
+        state = _wait_state(worker, TurretConnectionState.READY)
+        commands = [request.command for request in endpoint.request_history]
+        assert commands == [
+            CommandCode.EMERGENCY_STOP,
+            CommandCode.GET_STATUS,
+            CommandCode.SET_CONFIG,
+        ]
+        assert CommandCode.MOTOR_ON not in commands
+        assert CommandCode.MOTOR_OFF not in commands
+        assert state.motor_state is MotorState.ON
+        assert endpoint.status.motors_on is True
+        assert endpoint.status.motion_active is False
+    finally:
+        _shutdown(worker)
+
+
+def test_reconnect_preserves_motor_on_and_discards_old_motion() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        deadline = monotonic() + 0.5
+        while worker.current_state.motor_state is not MotorState.ON:
+            assert monotonic() < deadline
+            Event().wait(0.002)
+
+        history_start = len(endpoint.request_history)
+        transport = worker._transport
+        assert isinstance(transport, FakeTransport)
+        transport.queue_read_failure(FakeReadFailure.DISCONNECT)
+        worker.submit_move_relative(MoveRelativeCommand(5.0, 0.0))
+        _wait_state(worker, TurretConnectionState.CONNECTING)
+        state = _wait_state(worker, TurretConnectionState.READY)
+
+        commands = [
+            request.command for request in endpoint.request_history[history_start:]
+        ]
+        assert commands[0] is CommandCode.MOVE_RELATIVE
+        assert commands[1:] == [
+            CommandCode.EMERGENCY_STOP,
+            CommandCode.GET_STATUS,
+            CommandCode.SET_CONFIG,
+        ]
+        assert CommandCode.MOTOR_ON not in commands[1:]
+        assert CommandCode.MOTOR_OFF not in commands[1:]
+        assert state.motor_state is MotorState.ON
+        assert endpoint.status.motors_on is True
+        assert endpoint.status.motion_active is False
+    finally:
+        _shutdown(worker)
+
+
+def test_status_idle_interval_is_one_second() -> None:
+    from navmin.turret import worker as worker_module
+
+    assert worker_module._STATUS_IDLE_INTERVAL_SECONDS == 1.0
+
+
+def test_idle_status_poll_waits_for_uart_idle_and_resynchronizes_motor_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "navmin.turret.worker._STATUS_IDLE_INTERVAL_SECONDS", 0.05
+    )
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        deadline = monotonic() + 0.5
+        while worker.current_state.motor_state is not MotorState.ON:
+            assert monotonic() < deadline
+            Event().wait(0.002)
+
+        history_start = len(endpoint.request_history)
+        endpoint.set_status(motors_on=False)
+        Event().wait(0.02)
+        assert len(endpoint.request_history) == history_start
+        assert worker.current_state.motor_state is MotorState.ON
+
+        deadline = monotonic() + 0.5
+        while worker.current_state.motor_state is not MotorState.OFF:
+            assert monotonic() < deadline
+            Event().wait(0.002)
+
+        commands = [
+            request.command for request in endpoint.request_history[history_start:]
+        ]
+        assert commands[0] is CommandCode.GET_STATUS
+    finally:
+        _shutdown(worker)
+
+
+
+
+def test_neutral_operator_polling_does_not_starve_idle_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "navmin.turret.worker._STATUS_IDLE_INTERVAL_SECONDS", 0.05
+    )
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+
+        history_start = len(endpoint.request_history)
+        endpoint.set_status(motors_on=False)
+        deadline = monotonic() + 0.5
+        timestamp_ns = 1
+        while worker.current_state.motor_state is MotorState.ON:
+            assert monotonic() < deadline
+            worker.submit_operator_motion(
+                OperatorMotionSample(
+                    True, OperatorControlMode.TRIM, 0.0, 0.0, timestamp_ns
+                )
+            )
+            timestamp_ns += 1
+            Event().wait(0.005)
+
+        commands = [
+            request.command for request in endpoint.request_history[history_start:]
+        ]
+        assert CommandCode.GET_STATUS in commands
+        assert CommandCode.SET_VELOCITY not in commands
+    finally:
+        _shutdown(worker)
 
 
 def test_cross_thread_emergency_signal_never_writes_from_caller_thread() -> None:
@@ -790,7 +937,7 @@ def test_dynamic_set_config_publishes_only_confirmed_applied_snapshot() -> None:
         _shutdown(worker)
 
 
-def test_baud_update_is_latest_only_and_deferred_while_motors_on() -> None:
+def test_baud_update_applies_while_motors_on_if_stopped() -> None:
     endpoint = FakeStm32Endpoint()
     factory = _RecordingFactory(endpoint)
     worker = TurretWorker(_config(), transport_factory=factory)
@@ -803,35 +950,79 @@ def test_baud_update_is_latest_only_and_deferred_while_motors_on() -> None:
             assert monotonic() < deadline
             Event().wait(0.002)
 
-        baseline_baud_commands = sum(
-            request.command is CommandCode.SET_BAUDRATE
-            for request in endpoint.request_history
-        )
-        cfg1 = replace(
+        history_start = len(endpoint.request_history)
+        changed = replace(
             worker._desired_config,
-            serial=replace(worker._desired_config.serial, baudrate=57600),
+            serial=replace(worker._desired_config.serial, baudrate=115200),
         )
-        cfg2 = replace(cfg1, serial=replace(cfg1.serial, baudrate=115200))
-        worker.submit_config_update(ConfigUpdate(1, cfg1))
-        worker.submit_config_update(ConfigUpdate(2, cfg2))
-        Event().wait(0.03)
-        assert worker._transport.baudrate == 9600
-        assert sum(
-            request.command is CommandCode.SET_BAUDRATE
-            for request in endpoint.request_history
-        ) == baseline_baud_commands
+        worker.submit_config_update(ConfigUpdate(1, changed))
 
-        worker.motor_off()
         deadline = monotonic() + 0.5
         while worker._transport.baudrate != 115200:
             assert monotonic() < deadline
             Event().wait(0.002)
-        assert worker.current_state.motor_state is MotorState.OFF
-        assert endpoint.request_history[-2].command is CommandCode.MOTOR_OFF
-        assert endpoint.request_history[-1].command is CommandCode.SET_BAUDRATE
+
+        commands = [
+            request.command for request in endpoint.request_history[history_start:]
+        ]
+        assert commands == [CommandCode.GET_STATUS, CommandCode.SET_BAUDRATE]
+        assert CommandCode.MOTOR_OFF not in commands
+        assert worker.current_state.motor_state is MotorState.ON
     finally:
         _shutdown(worker)
 
+
+def test_baud_update_is_deferred_while_motion_active_and_idle_status_applies_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "navmin.turret.worker._STATUS_IDLE_INTERVAL_SECONDS", 0.02
+    )
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        worker.motor_on()
+        deadline = monotonic() + 0.5
+        while worker.current_state.motor_state is not MotorState.ON:
+            assert monotonic() < deadline
+            Event().wait(0.002)
+
+        endpoint.set_status(motion_active=True)
+        history_start = len(endpoint.request_history)
+        changed = replace(
+            worker._desired_config,
+            serial=replace(worker._desired_config.serial, baudrate=115200),
+        )
+        worker.submit_config_update(ConfigUpdate(1, changed))
+
+        deadline = monotonic() + 0.5
+        while len(endpoint.request_history) == history_start:
+            assert monotonic() < deadline
+            Event().wait(0.002)
+        assert endpoint.request_history[-1].command is CommandCode.GET_STATUS
+        assert worker._transport.baudrate == 9600
+
+        endpoint.set_status(motion_active=False)
+        deadline = monotonic() + 0.5
+        while worker._transport.baudrate != 115200:
+            assert monotonic() < deadline
+            Event().wait(0.002)
+
+        commands = [
+            request.command for request in endpoint.request_history[history_start:]
+        ]
+        assert commands == [
+            CommandCode.GET_STATUS,
+            CommandCode.GET_STATUS,
+            CommandCode.SET_BAUDRATE,
+        ]
+        assert CommandCode.MOTOR_OFF not in commands
+        assert worker.current_state.motor_state is MotorState.ON
+    finally:
+        _shutdown(worker)
 
 def test_serial_timing_change_reconnects_and_runtime_emulation_switch_is_ignored() -> None:
     endpoint = FakeStm32Endpoint()
@@ -1111,7 +1302,7 @@ def test_unrecoverable_local_recovery_failure_publishes_error() -> None:
     assert state.max_speed_x_deg_s is None
 
 
-def test_recovery_defers_pending_config_until_after_motor_off() -> None:
+def test_recovery_applies_pending_config_after_status_boundary() -> None:
     endpoint = FakeStm32Endpoint()
     factory = _RecordingFactory(endpoint)
     entered_backoff = Event()
@@ -1151,7 +1342,7 @@ def test_recovery_defers_pending_config_until_after_motor_off() -> None:
         ]
         assert commands == [
             CommandCode.EMERGENCY_STOP,
-            CommandCode.MOTOR_OFF,
+            CommandCode.GET_STATUS,
             CommandCode.SET_CONFIG,
         ]
         assert commands.count(CommandCode.SET_CONFIG) == 1
@@ -1198,7 +1389,7 @@ def test_normal_ingress_during_active_recovery_is_not_replayed_after_ready() -> 
         ]
         assert commands == [
             CommandCode.EMERGENCY_STOP,
-            CommandCode.MOTOR_OFF,
+            CommandCode.GET_STATUS,
             CommandCode.SET_CONFIG,
         ]
         assert CommandCode.MOTOR_ON not in commands
@@ -1240,10 +1431,10 @@ def test_emergency_during_active_recovery_is_serviced_before_ready() -> None:
         ]
         assert commands == [
             CommandCode.EMERGENCY_STOP,
-            CommandCode.MOTOR_OFF,
+            CommandCode.GET_STATUS,
             CommandCode.SET_CONFIG,
             CommandCode.EMERGENCY_STOP,
-            CommandCode.MOTOR_OFF,
+            CommandCode.GET_STATUS,
             CommandCode.SET_CONFIG,
         ]
         assert worker.current_state.motor_state is MotorState.OFF
@@ -1443,6 +1634,171 @@ def test_continue_tracking_motion_repeats_last_confirmed_velocity_through_latest
                 ]
             )
             >= 2
+        )
+    finally:
+        _shutdown(worker)
+
+
+def test_operator_motion_uses_separate_latest_slot_and_survives_tracking_invalidation() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+        assert worker.set_control_mode(TurretControlMode.TRACKING)
+        _wait_until(lambda: worker.current_state.control_mode is TurretControlMode.TRACKING)
+
+        worker.submit_operator_motion(
+            OperatorMotionSample(True, OperatorControlMode.TRIM, 0.0, 0.0, 10)
+        )
+        worker.submit_tracking_control(_tracking_sample(2.0, 20))
+        _wait_until(
+            lambda: any(
+                request.command is CommandCode.SET_VELOCITY
+                and isinstance(request.payload, SetVelocityPayload)
+                and request.payload.velocity_x_steps_s != 0
+                for request in endpoint.executed_request_history
+            )
+        )
+
+        history_start = len(endpoint.executed_request_history)
+        worker.submit_operator_motion(
+            OperatorMotionSample(True, OperatorControlMode.TRIM, 3.0, 0.0, 30)
+        )
+        _wait_until(
+            lambda: any(
+                request.command is CommandCode.SET_VELOCITY
+                and isinstance(request.payload, SetVelocityPayload)
+                and request.payload.velocity_x_steps_s != 0
+                for request in endpoint.executed_request_history[history_start:]
+            )
+        )
+
+        history_start = len(endpoint.executed_request_history)
+        worker.invalidate_tracking_control()
+        _wait_until(
+            lambda: any(
+                request.command is CommandCode.SET_VELOCITY
+                and isinstance(request.payload, SetVelocityPayload)
+                and request.payload.velocity_x_steps_s != 0
+                for request in endpoint.executed_request_history[history_start:]
+            )
+        )
+    finally:
+        _shutdown(worker)
+
+def test_simultaneous_operator_and_tracking_inputs_are_coalesced() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    assert worker._recover_once()
+    try:
+        assert worker.motor_on()
+        for _ in range(10):
+            worker._process_ready_once()
+            if worker.current_state.motor_state is MotorState.ON:
+                break
+        assert worker.current_state.motor_state is MotorState.ON
+
+        assert worker.set_control_mode(TurretControlMode.TRACKING)
+        for _ in range(10):
+            worker._process_ready_once()
+            if worker.current_state.control_mode is TurretControlMode.TRACKING:
+                break
+        assert worker.current_state.control_mode is TurretControlMode.TRACKING
+
+        history_start = len(endpoint.executed_request_history)
+        worker.submit_operator_motion(
+            OperatorMotionSample(True, OperatorControlMode.TRIM, 0.0, 0.0, 10)
+        )
+        worker.submit_tracking_control(_tracking_sample(2.0, 20))
+
+        assert worker._process_motion_inputs()
+        commands = endpoint.executed_request_history[history_start:]
+        velocity_commands = [
+            request
+            for request in commands
+            if request.command is CommandCode.SET_VELOCITY
+        ]
+        assert len(velocity_commands) == 1
+        payload = velocity_commands[0].payload
+        assert isinstance(payload, SetVelocityPayload)
+        assert payload.velocity_x_steps_s != 0
+    finally:
+        worker._close_transport()
+
+def test_operator_input_stale_timeout_stops_manual_velocity_and_requires_rearm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("navmin.turret.worker._OPERATOR_INPUT_STALE_SECONDS", 0.05)
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+
+        worker.submit_operator_motion(
+            OperatorMotionSample(True, OperatorControlMode.FULL, 0.0, 0.0, 1)
+        )
+        Event().wait(0.02)
+        history_start = len(endpoint.executed_request_history)
+        worker.submit_operator_motion(
+            OperatorMotionSample(True, OperatorControlMode.FULL, 8.0, 0.0, 2)
+        )
+        _wait_until(
+            lambda: any(
+                request.command is CommandCode.SET_VELOCITY
+                and isinstance(request.payload, SetVelocityPayload)
+                and request.payload.velocity_x_steps_s != 0
+                for request in endpoint.executed_request_history[history_start:]
+            )
+        )
+
+        history_start = len(endpoint.executed_request_history)
+        _wait_until(
+            lambda: any(
+                request.command is CommandCode.SET_VELOCITY
+                and isinstance(request.payload, SetVelocityPayload)
+                and request.payload.velocity_x_steps_s == 0
+                and request.payload.velocity_y_steps_s == 0
+                for request in endpoint.executed_request_history[history_start:]
+            ),
+            timeout=0.5,
+        )
+
+        history_start = len(endpoint.executed_request_history)
+        worker.submit_operator_motion(
+            OperatorMotionSample(True, OperatorControlMode.FULL, 8.0, 0.0, 3)
+        )
+        Event().wait(0.03)
+        assert not any(
+            request.command is CommandCode.SET_VELOCITY
+            and isinstance(request.payload, SetVelocityPayload)
+            and request.payload.velocity_x_steps_s != 0
+            for request in endpoint.executed_request_history[history_start:]
+        )
+
+        worker.submit_operator_motion(
+            OperatorMotionSample(True, OperatorControlMode.FULL, 0.0, 0.0, 4)
+        )
+        Event().wait(0.02)
+        history_start = len(endpoint.executed_request_history)
+        worker.submit_operator_motion(
+            OperatorMotionSample(True, OperatorControlMode.FULL, 8.0, 0.0, 5)
+        )
+        _wait_until(
+            lambda: any(
+                request.command is CommandCode.SET_VELOCITY
+                and isinstance(request.payload, SetVelocityPayload)
+                and request.payload.velocity_x_steps_s != 0
+                for request in endpoint.executed_request_history[history_start:]
+            )
         )
     finally:
         _shutdown(worker)

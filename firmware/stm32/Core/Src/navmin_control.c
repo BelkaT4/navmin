@@ -161,6 +161,54 @@ static void hard_stop_motion(navmin_control_t *control)
     exit_critical(control);
 }
 
+static bool motion_is_active_locked(const navmin_control_t *control)
+{
+    return control->relative_target_present ||
+           control->motion.x.current_velocity_q != 0 ||
+           control->motion.x.target_velocity_q != 0 ||
+           control->motion.y.current_velocity_q != 0 ||
+           control->motion.y.target_velocity_q != 0;
+}
+
+bool navmin_control_get_status(
+    navmin_control_t *control,
+    navmin_control_status_t *status
+)
+{
+    if (control == NULL || status == NULL) {
+        return false;
+    }
+
+    enter_critical(control);
+    status->configured = control->configured;
+    status->motors_on = control->motors_on;
+    status->motion_active = motion_is_active_locked(control);
+    exit_critical(control);
+    return true;
+}
+
+static navmin_result_code_t get_status_flags(void *context, uint8_t *status_flags)
+{
+    navmin_control_status_t status;
+    navmin_control_t *control = context;
+    uint8_t flags = 0U;
+
+    if (status_flags == NULL || !navmin_control_get_status(control, &status)) {
+        return NAVMIN_RESULT_INTERNAL_ERROR;
+    }
+    if (status.motors_on) {
+        flags |= NAVMIN_STATUS_FLAG_MOTORS_ON;
+    }
+    if (status.configured) {
+        flags |= NAVMIN_STATUS_FLAG_CONFIGURED;
+    }
+    if (status.motion_active) {
+        flags |= NAVMIN_STATUS_FLAG_MOTION_ACTIVE;
+    }
+    *status_flags = flags;
+    return NAVMIN_RESULT_OK;
+}
+
 static bool config_is_valid(const navmin_control_config_t *config)
 {
     return config->max_speed_x_steps_s > 0U &&
@@ -476,6 +524,7 @@ navmin_protocol_executor_t navmin_control_protocol_executor(navmin_control_t *co
 
     executor.context = control;
     executor.emergency_stop = navmin_control_emergency_stop;
+    executor.get_status = get_status_flags;
     executor.execute_command = navmin_control_execute_command;
     return executor;
 }

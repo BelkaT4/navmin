@@ -47,6 +47,7 @@ from navmin.contracts import (
     ConfigUpdate,
     DistanceSource,
     MotorState,
+    MoveRelativeCommand,
     PlatformMotionRate,
     TargetRef,
     TrackingError,
@@ -1006,6 +1007,61 @@ def test_ui_vt11_low_light_setting_queues_one_atomic_runtime_update_per_camera(
     assert all(len(items) == 1 for items in queued.values())
 
 
+def test_ui_vt11_rev6_setting_restarts_only_active_day_processors(
+    monkeypatch,
+) -> None:
+    runtime, _sources, _endpoint = _injected_runtime(stereo_right_enabled=True)
+
+    day = VisionProcessorSelection(
+        "Vt11VisionProcessor",
+        "day",
+        experimental_rev6=True,
+    )
+    thermal = VisionProcessorSelection("Vt11VisionProcessor", "thermal")
+    runtime.ui_dependencies.apply_vision_processor_selection(CameraRole.OVERVIEW, day)
+    runtime.ui_dependencies.apply_vision_processor_selection(
+        CameraRole.STEREO_LEFT, thermal
+    )
+
+    queued: dict[CameraRole, list[VisionProcessorSelection]] = {
+        camera: [] for camera in runtime.camera_workers
+    }
+    for camera, worker in runtime.camera_workers.items():
+        monkeypatch.setattr(
+            worker,
+            "submit_processor_selection",
+            queued[camera].append,
+        )
+
+    disabled = replace(
+        runtime.ui_dependencies.ui_config.vt11,
+        experimental_rev6=False,
+    )
+    runtime.ui_dependencies.apply_vt11_ui_config(disabled)
+
+    assert queued[CameraRole.OVERVIEW] == [
+        VisionProcessorSelection(
+            "Vt11VisionProcessor",
+            "day",
+            experimental_rev6=False,
+        )
+    ]
+    assert queued[CameraRole.STEREO_LEFT] == []
+    assert queued[CameraRole.STEREO_RIGHT] == []
+    assert (
+        runtime.ui_dependencies.vision_processor_selections[
+            CameraRole.OVERVIEW
+        ].experimental_rev6
+        is False
+    )
+    assert (
+        runtime.ui_dependencies.vision_processor_selections[
+            CameraRole.STEREO_LEFT
+        ].experimental_rev6
+        is False
+    )
+
+
 def test_motion_calibration_profile_is_temporary_bounded_and_restored_once(
     monkeypatch,
 ) -> None:
@@ -1254,7 +1310,7 @@ def test_shared_runtime_starts_and_exposes_complete_ui_dependency_surface() -> N
     assert not runtime.turret_worker.is_alive()
 
 
-def test_shutdown_stops_motion_and_confirms_motor_off_before_worker_shutdown(
+def test_shutdown_does_not_issue_turret_control_or_change_motor_power(
     monkeypatch,
 ) -> None:
     runtime, _sources, endpoint = _injected_runtime()
@@ -1272,7 +1328,9 @@ def test_shutdown_stops_motion_and_confirms_motor_off_before_worker_shutdown(
     motor_state_at_worker_shutdown: list[MotorState] = []
 
     def checking_shutdown(timeout: float) -> None:
-        motor_state_at_worker_shutdown.append(runtime.turret_worker.current_state.motor_state)
+        motor_state_at_worker_shutdown.append(
+            runtime.turret_worker.current_state.motor_state
+        )
         original_shutdown(timeout)
 
     monkeypatch.setattr(runtime.turret_worker, "shutdown", checking_shutdown)
@@ -1282,8 +1340,42 @@ def test_shutdown_stops_motion_and_confirms_motor_off_before_worker_shutdown(
     commands = [
         request.command for request in endpoint.executed_request_history[history_start:]
     ]
-    assert commands[:2] == [CommandCode.SET_VELOCITY, CommandCode.MOTOR_OFF]
-    assert motor_state_at_worker_shutdown == [MotorState.OFF]
+    assert CommandCode.SET_VELOCITY not in commands
+    assert CommandCode.EMERGENCY_STOP not in commands
+    assert CommandCode.MOTOR_OFF not in commands
+    assert CommandCode.MOTOR_ON not in commands
+    assert motor_state_at_worker_shutdown == [MotorState.ON]
+    assert endpoint.status.motors_on is True
+    assert not runtime.turret_worker.is_alive()
+
+
+def test_shutdown_does_not_interrupt_accepted_relative_move() -> None:
+    runtime, _sources, endpoint = _injected_runtime()
+    runtime.start()
+    _wait_until(
+        lambda: runtime.turret_worker.current_state.connection_state
+        is TurretConnectionState.READY
+    )
+    assert runtime.turret_worker.motor_on()
+    _wait_until(
+        lambda: runtime.turret_worker.current_state.motor_state is MotorState.ON
+    )
+
+    runtime.turret_worker.submit_move_relative(MoveRelativeCommand(1.0, 0.0))
+    _wait_until(lambda: endpoint.status.motion_active)
+
+    history_start = len(endpoint.executed_request_history)
+    runtime.shutdown(timeout=1.0)
+
+    commands = [
+        request.command for request in endpoint.executed_request_history[history_start:]
+    ]
+    assert CommandCode.SET_VELOCITY not in commands
+    assert CommandCode.EMERGENCY_STOP not in commands
+    assert CommandCode.MOTOR_OFF not in commands
+    assert CommandCode.MOTOR_ON not in commands
+    assert endpoint.status.motors_on is True
+    assert endpoint.status.motion_active is True
     assert not runtime.turret_worker.is_alive()
 
 

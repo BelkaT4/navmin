@@ -386,14 +386,17 @@ def _gate_f(
     startup_commands = _commands(startup_records)
     expected_startup = (
         CommandCode.EMERGENCY_STOP,
-        CommandCode.MOTOR_OFF,
+        CommandCode.GET_STATUS,
         CommandCode.SET_CONFIG,
     )
     _require(
         startup_commands[:3] == expected_startup,
         f"unexpected worker recovery commands: {_command_summary(startup_commands)}",
     )
-    _require(ready.motor_state is MotorState.OFF, "recovery did not leave motors OFF")
+    _require(
+        ready.motor_state is MotorState.OFF,
+        "startup GET_STATUS did not report motors OFF",
+    )
     _require(
         ready.max_speed_x_deg_s is not None,
         "recovery did not publish applied STM32 limits",
@@ -609,8 +612,8 @@ def _gate_h(
         "worker changed configured port string during reconnect",
     )
     _require(
-        recovered.motor_state is MotorState.OFF,
-        "hard reconnect did not return with motors OFF",
+        recovered.motor_state is MotorState.ON,
+        "hard reconnect GET_STATUS did not preserve motors ON",
     )
     recovery_commands = _commands(
         emulator.requests_after(before.physical_request_count)
@@ -623,15 +626,13 @@ def _gate_h(
         CommandCode.SET_CONFIG in recovery_commands,
         "recovery SET_CONFIG was not observed",
     )
-
-    revision = worker.state_updates.snapshot().revision
-    _require(worker.motor_on(), "post-recovery MOTOR_ON ingress rejected")
-    post_recovery = _wait_worker_state(
-        worker,
-        lambda state: state.motor_state is MotorState.ON,
-        timeout_s=timeout_s,
-        after_revision=revision,
-        failure="post-recovery MOTOR_ON was not confirmed",
+    _require(
+        CommandCode.MOTOR_ON not in recovery_commands,
+        "recovery issued an unexpected MOTOR_ON",
+    )
+    _require(
+        CommandCode.MOTOR_OFF not in recovery_commands,
+        "recovery issued an unexpected MOTOR_OFF",
     )
     return GateOutcome(
         "H",
@@ -643,7 +644,8 @@ def _gate_h(
             "worker observed loss: READY -> CONNECTING -> READY",
             f"SerialTransport instances: {before_factory_count} -> {len(factory.transports)}",
             f"recovery commands: {_command_summary(recovery_commands)}",
-            f"motor after recovery / post-recovery action: OFF / {post_recovery.motor_state.name}",
+            f"motor after recovery: {recovered.motor_state.name} (power state preserved)",
+            "recovery emitted neither MOTOR_ON nor MOTOR_OFF",
         ),
     )
 

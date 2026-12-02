@@ -81,10 +81,14 @@ def test_default_processor_is_legacy14() -> None:
     assert isinstance(create_vision_processor(), Legacy14VisionProcessor)
 
 
-@pytest.mark.parametrize("profile", ["day", "thermal"])
-def test_factory_creates_vt11_with_internal_profile(
+@pytest.mark.parametrize(
+    ("profile", "expected_rev6"),
+    [("day", True), ("thermal", False)],
+)
+def test_factory_creates_vt11_with_internal_profile_and_owner_default_rev6(
     monkeypatch: pytest.MonkeyPatch,
     profile: str,
+    expected_rev6: bool,
 ) -> None:
     monkeypatch.setattr(vt11_settings, "VT11_PROFILE", profile)
 
@@ -92,16 +96,36 @@ def test_factory_creates_vt11_with_internal_profile(
 
     assert isinstance(processor, Vt11VisionProcessor)
     assert processor.settings_snapshot.profile == profile
+    assert (
+        processor.settings_snapshot.integration_settings["experimental_rev6"]
+        is expected_rev6
+    )
 
 
-@pytest.mark.parametrize("profile", ["invalid", "DAY"])
+def test_factory_owner_default_rev6_can_be_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(vt11_settings, "VT11_PROFILE", "day")
+    monkeypatch.setattr(vt11_settings, "VT11_EXPERIMENTAL_REV6", False)
+
+    processor = create_vision_processor("Vt11VisionProcessor")
+
+    assert isinstance(processor, Vt11VisionProcessor)
+    assert processor.settings_snapshot.profile == "day"
+    assert processor.settings_snapshot.integration_settings["experimental_rev6"] is False
+
+
+@pytest.mark.parametrize("profile", ["invalid", "DAY", "rev6"])
 def test_factory_rejects_invalid_vt11_internal_profile(
     monkeypatch: pytest.MonkeyPatch,
     profile: str,
 ) -> None:
     monkeypatch.setattr(vt11_settings, "VT11_PROFILE", profile)
 
-    with pytest.raises(ValueError, match="VT11_PROFILE must be 'day' or 'thermal'"):
+    with pytest.raises(
+        ValueError,
+        match="VT11_PROFILE must be 'day' or 'thermal'",
+    ):
         create_vision_processor("Vt11VisionProcessor")
 
 
@@ -117,6 +141,42 @@ def test_runtime_processor_selection_uses_explicit_vt11_profile() -> None:
 
     assert isinstance(processor, Vt11VisionProcessor)
     assert processor.settings_snapshot.profile == "thermal"
+    assert (
+        processor.settings_snapshot.integration_settings["experimental_rev6"]
+        is False
+    )
+
+
+def test_runtime_processor_selection_enables_rev6_as_day_feature() -> None:
+    selection = VisionProcessorSelection(
+        VT11_VISION_PROCESSOR_CLASS,
+        "day",
+        experimental_rev6=True,
+    )
+
+    processor = create_selected_vision_processor(selection)
+
+    assert isinstance(processor, Vt11VisionProcessor)
+    assert processor.settings_snapshot.profile == "day"
+    assert (
+        processor.settings_snapshot.integration_settings["experimental_rev6"]
+        is True
+    )
+
+
+def test_rev6_selection_is_rejected_outside_vt11_day() -> None:
+    with pytest.raises(ValueError, match="only valid for VT11 DAY"):
+        VisionProcessorSelection(
+            VT11_VISION_PROCESSOR_CLASS,
+            "thermal",
+            experimental_rev6=True,
+        )
+    with pytest.raises(ValueError, match="only valid for VT11 DAY"):
+        VisionProcessorSelection(
+            "Legacy14VisionProcessor",
+            "default",
+            experimental_rev6=True,
+        )
 
 
 def test_runtime_processor_selection_uses_default_legacy_profile() -> None:

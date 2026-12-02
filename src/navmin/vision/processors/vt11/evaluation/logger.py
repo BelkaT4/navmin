@@ -16,7 +16,13 @@ def session_rows(session):
     return rows
 
 
-def export_session_csv(session, path: str | Path, *, fps: float | None = None) -> Path:
+def export_session_csv(
+    session,
+    path: str | Path,
+    *,
+    fps: float | None = None,
+    frame_timestamp_reader=None,
+) -> Path:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     columns = [
@@ -31,9 +37,14 @@ def export_session_csv(session, path: str | Path, *, fps: float | None = None) -
         w.writeheader()
         for frame_index, mode, item in session_rows(session):
             sel = item.selected
+            timestamp = (
+                frame_timestamp_reader(frame_index)
+                if frame_timestamp_reader is not None
+                else (frame_index / fps if fps and fps > 0 else None)
+            )
             w.writerow({
                 "frame": frame_index,
-                "timestamp_s": "" if not fps or fps <= 0 else f"{frame_index / fps:.9f}",
+                "timestamp_s": "" if timestamp is None else f"{timestamp:.9f}",
                 "mode": mode,
                 "status": item.status,
                 "x": "" if sel is None else f"{sel.center_x:.6f}",

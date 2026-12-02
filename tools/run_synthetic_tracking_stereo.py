@@ -33,6 +33,11 @@ def _parser() -> argparse.ArgumentParser:
         default=100,
         help="Run production SGBM every Nth joined target observation.",
     )
+    parser.add_argument(
+        "--rev6",
+        action="store_true",
+        help="Enable REV6 extensions for the VT11 DAY tracker.",
+    )
     parser.add_argument("--json", default=None, help="Optional JSON result path.")
     return parser
 
@@ -44,10 +49,12 @@ def main() -> int:
         frame_count=args.frames,
         selection_frame=args.selection_frame,
         distance_stride=args.distance_stride,
+        experimental_rev6=args.rev6,
     )
     print(
         "SYNTHETIC TRACKING STEREO "
-        f"status={result.status} frames={result.frames} "
+        f"status={result.status} rev6={result.experimental_rev6} "
+        f"frames={result.frames} "
         f"acquired={result.target_acquired_frame} ended={result.target_end_frame} "
         f"exact_pairs={result.exact_pairs} observations={result.target_observations} "
         f"distance={result.distance_successes}/{result.distance_attempts} "

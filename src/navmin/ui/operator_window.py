@@ -26,6 +26,16 @@ from PyQt6.QtWidgets import (
 
 from navmin.config.models import (
     AimingConfig,
+    AxisDirection,
+    HatDirection,
+    InputBindingConfig,
+    InputBindingsConfig,
+    JoystickAxisBindingConfig,
+    JoystickButtonBindingConfig,
+    JoystickHatBindingConfig,
+    KeyboardKeyBindingConfig,
+    MouseButtonBindingConfig,
+    OperatorInputConfig,
     PidControllerConfig,
     Stm32Config,
     TrackingControlConfig,
@@ -51,6 +61,15 @@ _CAMERA_ORDER = (
     CameraRole.STEREO_LEFT,
     CameraRole.STEREO_RIGHT,
 )
+_INPUT_ACTIONS = (
+    ("left", "Влево"),
+    ("right", "Вправо"),
+    ("up", "Вверх"),
+    ("down", "Вниз"),
+    ("toggle_control_mode", "Переключить Полное / Доводка"),
+    ("crosshair_action", "Действие в перекрестии"),
+)
+
 _PROCESSOR_LABELS = {
     DEFAULT_VISION_PROCESSOR_CLASS: "Legacy14",
     VT11_VISION_PROCESSOR_CLASS: "VT11",
@@ -83,6 +102,9 @@ class OperatorWindow(QWidget):
         on_tracking_visualization_changed: Callable[[TrackingVisualizationConfig], None],
         vt11_ui_config: Vt11UiConfig,
         on_vt11_ui_config_changed: Callable[[Vt11UiConfig], None],
+        operator_input_config: OperatorInputConfig,
+        on_operator_input_config_changed: Callable[[OperatorInputConfig], None],
+        on_capture_input_binding: Callable[[str, int], None],
         use_camera_time_for_tracking: bool,
         on_use_camera_time_for_tracking_changed: Callable[[bool], None],
         tracking_stereo_left_hfov_deg: float | None = None,
@@ -128,6 +150,10 @@ class OperatorWindow(QWidget):
         self._vt11_ui_config = vt11_ui_config
         self._on_vt11_ui_config_changed = on_vt11_ui_config_changed
         self._syncing_vt11_ui = False
+        self._operator_input_config = operator_input_config
+        self._on_operator_input_config_changed = on_operator_input_config_changed
+        self._on_capture_input_binding = on_capture_input_binding
+        self._syncing_operator_input = False
         self._on_use_camera_time_for_tracking_changed = (
             on_use_camera_time_for_tracking_changed
         )
@@ -189,6 +215,7 @@ class OperatorWindow(QWidget):
         self._build_visualization_controls(tracking_visualization_config)
         self._build_detector_controls()
         self._build_vt11_controls(vt11_ui_config)
+        self._build_input_controls(operator_input_config)
         self._build_diagnostics_controls()
         self._build_action_controls()
         self._build_layout()
@@ -402,6 +429,9 @@ class OperatorWindow(QWidget):
             detector.currentIndexChanged.connect(
                 lambda _index, cam=camera: self._detector_changed(cam)
             )
+            profile.currentIndexChanged.connect(
+                lambda _index: self._sync_vt11_low_light_availability()
+            )
             apply_button.clicked.connect(
                 lambda _checked=False, cam=camera: self._apply_detector_selection(cam)
             )
@@ -452,6 +482,13 @@ class OperatorWindow(QWidget):
         self.vt11_candidate_tolerance_input.setToolTip(
             "Максимальное расстояние от клика до рамки кандидата при выборе цели."
         )
+        self.vt11_rev6_checkbox = QCheckBox("Улучшенное сопровождение REV6")
+        self.vt11_rev6_checkbox.setToolTip(
+            "Только VT11 DAY. Изменение REV6 закрывает текущую target session и "
+            "создаёт новую camera generation; цель после этого выбирается заново."
+        )
+        self.vt11_rev6_note_label = QLabel("")
+        self.vt11_rev6_note_label.setWordWrap(True)
         self.vt11_low_light_blur_checkbox = QCheckBox("Слабое освещение / смаз")
         self.vt11_low_light_blur_checkbox.setToolTip(
             "Только VT11 DAY: на лету одновременно включает blur-aware identity, "
@@ -466,6 +503,7 @@ class OperatorWindow(QWidget):
         self.vt11_candidate_tolerance_input.valueChanged.connect(
             self._apply_vt11_ui_config
         )
+        self.vt11_rev6_checkbox.stateChanged.connect(self._apply_vt11_ui_config)
         self.vt11_low_light_blur_checkbox.stateChanged.connect(
             self._apply_vt11_ui_config
         )
@@ -480,6 +518,7 @@ class OperatorWindow(QWidget):
             self.vt11_candidate_tolerance_input.setValue(
                 config.candidate_click_tolerance_px
             )
+            self.vt11_rev6_checkbox.setChecked(config.experimental_rev6)
             self.vt11_low_light_blur_checkbox.setChecked(
                 config.low_light_blur_mode
             )
@@ -487,24 +526,47 @@ class OperatorWindow(QWidget):
             self._syncing_vt11_ui = False
 
     def _sync_vt11_low_light_availability(self) -> None:
-        vt11_profiles = [
-            selection.profile_name
-            for camera, selection in self._vision_processor_selections.items()
-            if camera in self._available_cameras
-            and selection.class_name == VT11_VISION_PROCESSOR_CLASS
-        ]
+        vt11_profiles: list[str] = []
+        for camera in self._available_cameras:
+            controls = self.detector_controls.get(camera)
+            if controls is None:
+                continue
+            detector = controls["detector"]
+            profile = controls["profile"]
+            assert isinstance(detector, QComboBox)
+            assert isinstance(profile, QComboBox)
+            if str(detector.currentData()) == VT11_VISION_PROCESSOR_CLASS:
+                vt11_profiles.append(str(profile.currentData()))
         has_day = "day" in vt11_profiles
         has_thermal = "thermal" in vt11_profiles
+        self.vt11_rev6_checkbox.blockSignals(True)
+        try:
+            self.vt11_rev6_checkbox.setChecked(
+                self._vt11_ui_config.experimental_rev6 if has_day else False
+            )
+        finally:
+            self.vt11_rev6_checkbox.blockSignals(False)
+        self.vt11_rev6_checkbox.setEnabled(has_day)
         self.vt11_low_light_blur_checkbox.setEnabled(has_day)
         if has_day:
+            self.vt11_rev6_note_label.setText(
+                "REV6 применяется только к VT11 DAY. Изменение перезапускает "
+                "DAY processor/session; THERMAL всегда использует REV6 OFF."
+            )
             self.vt11_low_light_note_label.setText(
                 "Настройка применяется только к VT11 DAY; THERMAL её игнорирует."
             )
         elif has_thermal:
+            self.vt11_rev6_note_label.setText(
+                "Недоступно: настроенные VT11 используют профиль THERMAL; REV6 OFF."
+            )
             self.vt11_low_light_note_label.setText(
                 "Недоступно: настроенные VT11 используют профиль THERMAL."
             )
         else:
+            self.vt11_rev6_note_label.setText(
+                "Недоступно: профиль VT11 DAY сейчас не выбран."
+            )
             self.vt11_low_light_note_label.setText(
                 "Недоступно: профиль VT11 DAY сейчас не выбран."
             )
@@ -513,6 +575,7 @@ class OperatorWindow(QWidget):
         if self._syncing_vt11_ui:
             return
         config = Vt11UiConfig(
+            experimental_rev6=self.vt11_rev6_checkbox.isChecked(),
             low_light_blur_mode=self.vt11_low_light_blur_checkbox.isChecked(),
             auto_select_candidate_on_first_click=(
                 self.vt11_auto_select_checkbox.isChecked()
@@ -526,11 +589,23 @@ class OperatorWindow(QWidget):
             self._on_vt11_ui_config_changed(config)
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             self._sync_vt11_controls(previous)
-            self.vt11_low_light_note_label.setText(
-                f"Ошибка применения VT11: {exc}"
-            )
+            message = f"Ошибка применения VT11: {exc}"
+            self.vt11_rev6_note_label.setText(message)
+            self.vt11_low_light_note_label.setText(message)
             return
         self._vt11_ui_config = config
+        self._vision_processor_selections = {
+            camera: (
+                replace(
+                    selection,
+                    experimental_rev6=config.experimental_rev6,
+                )
+                if selection.class_name == VT11_VISION_PROCESSOR_CLASS
+                and selection.profile_name == "day"
+                else selection
+            )
+            for camera, selection in self._vision_processor_selections.items()
+        }
         self._sync_vt11_low_light_availability()
 
     def _build_diagnostics_controls(self) -> None:
@@ -553,6 +628,68 @@ class OperatorWindow(QWidget):
             "prediction_offset_x": QLabel("0 deg"),
             "prediction_offset_y": QLabel("0 deg"),
         }
+
+    def _build_input_controls(self, config: OperatorInputConfig) -> None:
+        self.input_enabled_checkbox = QCheckBox("Расширенное управление")
+        self.input_enabled_checkbox.setChecked(config.enabled)
+        self.input_enabled_checkbox.stateChanged.connect(self._apply_input_enabled)
+
+        self.input_deadzone = QDoubleSpinBox()
+        self.input_deadzone.setRange(0.0, 0.50)
+        self.input_deadzone.setSingleStep(0.01)
+        self.input_deadzone.setDecimals(2)
+
+        self.input_speed_fields = {
+            "full_max_speed_x_deg_s": self._input_speed_spinbox(),
+            "full_max_speed_y_deg_s": self._input_speed_spinbox(),
+            "trim_max_speed_x_deg_s": self._input_speed_spinbox(),
+            "trim_max_speed_y_deg_s": self._input_speed_spinbox(),
+        }
+        self.input_apply_button = QPushButton("Применить параметры управления")
+        self.input_apply_button.clicked.connect(self._apply_input_parameters)
+        self.input_status_label = QLabel("")
+        self.input_status_label.setWordWrap(True)
+
+        self.input_binding_buttons: dict[tuple[str, int], QPushButton] = {}
+        self.input_binding_clear_buttons: dict[tuple[str, int], QPushButton] = {}
+        self.input_action_reset_buttons: dict[str, QPushButton] = {}
+        for action, _title in _INPUT_ACTIONS:
+            for slot in (1, 2):
+                button = QPushButton()
+                button.clicked.connect(
+                    lambda _checked=False, name=action, index=slot: (
+                        self._begin_input_capture(name, index)
+                    )
+                )
+                self.input_binding_buttons[(action, slot)] = button
+                clear = QPushButton("×")
+                clear.setFixedWidth(28)
+                clear.setToolTip("Очистить это назначение")
+                clear.clicked.connect(
+                    lambda _checked=False, name=action, index=slot: (
+                        self._clear_input_binding(name, index)
+                    )
+                )
+                self.input_binding_clear_buttons[(action, slot)] = clear
+            reset = QPushButton("По умолчанию")
+            reset.clicked.connect(
+                lambda _checked=False, name=action: self._reset_input_action(name)
+            )
+            self.input_action_reset_buttons[action] = reset
+        self.input_reset_all_button = QPushButton("Вернуть все назначения по умолчанию")
+        self.input_reset_all_button.clicked.connect(self._reset_all_input_bindings)
+        self.input_conflict_label = QLabel("")
+        self.input_conflict_label.setWordWrap(True)
+        self._sync_input_controls(config)
+
+    @staticmethod
+    def _input_speed_spinbox() -> QDoubleSpinBox:
+        editor = QDoubleSpinBox()
+        editor.setRange(0.1, 1_000.0)
+        editor.setSingleStep(1.0)
+        editor.setDecimals(1)
+        editor.setSuffix(" °/с")
+        return editor
 
     def _build_action_controls(self) -> None:
         self.aim_point_button = QPushButton("ПРИЦЕЛЬНАЯ ТОЧКА")
@@ -617,6 +754,7 @@ class OperatorWindow(QWidget):
                 "Турель",
                 "Отслеживание",
                 "Калибровка",
+                "Настройки ввода",
                 "Дополнительно",
             ]
         )
@@ -626,6 +764,7 @@ class OperatorWindow(QWidget):
             self._turret_page(),
             self._observation_page(),
             self._calibration_page(),
+            self._input_page(),
             self._additional_page(),
         ):
             self.pages.addWidget(self._scroll_page(page))
@@ -758,6 +897,8 @@ class OperatorWindow(QWidget):
 
         vt11_conditions_group = QGroupBox("VT11 — условия наблюдения")
         vt11_conditions_layout = QVBoxLayout(vt11_conditions_group)
+        vt11_conditions_layout.addWidget(self.vt11_rev6_checkbox)
+        vt11_conditions_layout.addWidget(self.vt11_rev6_note_label)
         vt11_conditions_layout.addWidget(self.vt11_low_light_blur_checkbox)
         vt11_conditions_layout.addWidget(self.vt11_low_light_note_label)
         layout.addWidget(vt11_conditions_group)
@@ -828,6 +969,64 @@ class OperatorWindow(QWidget):
             note.setWordWrap(True)
             layout.addWidget(note)
         layout.addWidget(self.position_button)
+        layout.addStretch(1)
+        return page
+
+    def _input_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        enable_group = QGroupBox("Ручное управление")
+        enable_layout = QVBoxLayout(enable_group)
+        enable_layout.addWidget(self.input_enabled_checkbox)
+        note = QLabel(
+            "При выключении NavMin работает по прежнему пути управления. "
+            "Движение мыши не используется; поддерживаются клавиши, кнопки мыши "
+            "и органы управления джойстика."
+        )
+        note.setWordWrap(True)
+        enable_layout.addWidget(note)
+        layout.addWidget(enable_group)
+
+        parameters_group = QGroupBox("Параметры")
+        parameters = QGridLayout(parameters_group)
+        parameters.addWidget(QLabel("Мёртвая зона осей"), 0, 0)
+        parameters.addWidget(self.input_deadzone, 0, 1)
+        rows = (
+            ("Полное — скорость X", "full_max_speed_x_deg_s"),
+            ("Полное — скорость Y", "full_max_speed_y_deg_s"),
+            ("Доводка — скорость X", "trim_max_speed_x_deg_s"),
+            ("Доводка — скорость Y", "trim_max_speed_y_deg_s"),
+        )
+        for row, (title, field) in enumerate(rows, start=1):
+            parameters.addWidget(QLabel(title), row, 0)
+            parameters.addWidget(self.input_speed_fields[field], row, 1)
+        parameters.addWidget(self.input_apply_button, len(rows) + 1, 0, 1, 2)
+        parameters.addWidget(self.input_status_label, len(rows) + 2, 0, 1, 2)
+        layout.addWidget(parameters_group)
+
+        bindings_group = QGroupBox("Назначения")
+        bindings = QGridLayout(bindings_group)
+        bindings.addWidget(QLabel("Действие"), 0, 0)
+        bindings.addWidget(QLabel("Назначение 1"), 0, 1, 1, 2)
+        bindings.addWidget(QLabel("Назначение 2"), 0, 3, 1, 2)
+        for row, (action, title) in enumerate(_INPUT_ACTIONS, start=1):
+            bindings.addWidget(QLabel(title), row, 0)
+            bindings.addWidget(self.input_binding_buttons[(action, 1)], row, 1)
+            bindings.addWidget(self.input_binding_clear_buttons[(action, 1)], row, 2)
+            bindings.addWidget(self.input_binding_buttons[(action, 2)], row, 3)
+            bindings.addWidget(self.input_binding_clear_buttons[(action, 2)], row, 4)
+            bindings.addWidget(self.input_action_reset_buttons[action], row, 5)
+        final_row = len(_INPUT_ACTIONS) + 1
+        bindings.addWidget(self.input_reset_all_button, final_row, 0, 1, 6)
+        bindings.addWidget(self.input_conflict_label, final_row + 1, 0, 1, 6)
+        capture_note = QLabel(
+            "Для назначения нажмите соответствующее поле и затем клавишу, кнопку, "
+            "D-pad или отклоните ось джойстика. Esc отменяет назначение."
+        )
+        capture_note.setWordWrap(True)
+        bindings.addWidget(capture_note, final_row + 2, 0, 1, 6)
+        layout.addWidget(bindings_group)
         layout.addStretch(1)
         return page
 
@@ -1105,6 +1304,7 @@ class OperatorWindow(QWidget):
             None,
         )
         profile.setEnabled(detector.isEnabled())
+        self._sync_vt11_low_light_availability()
 
     def _apply_detector_selection(self, camera: CameraRole) -> None:
         controls = self.detector_controls[camera]
@@ -1120,16 +1320,27 @@ class OperatorWindow(QWidget):
         class_name = str(detector.currentData())
         profile_name = str(profile.currentData())
         try:
-            selection = VisionProcessorSelection(class_name, profile_name)
+            selection = VisionProcessorSelection(
+                class_name,
+                profile_name,
+                experimental_rev6=(
+                    self._vt11_ui_config.experimental_rev6
+                    if class_name == VT11_VISION_PROCESSOR_CLASS
+                    and profile_name == "day"
+                    else False
+                ),
+            )
             callback(camera, selection)
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             status.setText(f"Ошибка: {exc}")
             return
         self._vision_processor_selections[camera] = selection
         self._sync_vt11_low_light_availability()
+        rev6_suffix = " / REV6" if selection.experimental_rev6 else ""
         status.setText(
             "Отправлено: "
-            f"{_PROCESSOR_LABELS[selection.class_name]} / {selection.profile_name}"
+            f"{_PROCESSOR_LABELS[selection.class_name]} / "
+            f"{selection.profile_name}{rev6_suffix}"
         )
 
     def _apply_camera_time_for_tracking(self, _state: int = 0) -> None:
@@ -1170,6 +1381,136 @@ class OperatorWindow(QWidget):
             self.show_right_camera_checkbox.setChecked(bool(enabled))
         finally:
             self._syncing_show_right_camera = False
+
+    def set_operator_input_config(self, config: OperatorInputConfig) -> None:
+        self._sync_input_controls(config)
+
+    def cancel_input_capture(self) -> None:
+        self._sync_input_binding_buttons(self._operator_input_config)
+        self.input_status_label.setText("Назначение отменено.")
+
+    def _sync_input_controls(self, config: OperatorInputConfig) -> None:
+        self._syncing_operator_input = True
+        try:
+            self._operator_input_config = config
+            self.input_enabled_checkbox.setChecked(config.enabled)
+            self.input_deadzone.setValue(config.deadzone)
+            for field, editor in self.input_speed_fields.items():
+                editor.setValue(float(getattr(config, field)))
+            self._sync_input_binding_buttons(config)
+            self._refresh_input_conflicts(config)
+        finally:
+            self._syncing_operator_input = False
+
+    def _sync_input_binding_buttons(self, config: OperatorInputConfig) -> None:
+        for action, _title in _INPUT_ACTIONS:
+            action_bindings = getattr(config.bindings, action)
+            for slot in (1, 2):
+                binding = getattr(action_bindings, f"binding_{slot}")
+                button = self.input_binding_buttons[(action, slot)]
+                text = self._format_input_binding(binding)
+                button.setText(text)
+                button.setToolTip(text)
+
+    def _apply_input_enabled(self, _state: int = 0) -> None:
+        if self._syncing_operator_input:
+            return
+        config = replace(
+            self._operator_input_config,
+            enabled=self.input_enabled_checkbox.isChecked(),
+        )
+        self._on_operator_input_config_changed(config)
+
+    def _apply_input_parameters(self) -> None:
+        config = replace(
+            self._operator_input_config,
+            deadzone=self.input_deadzone.value(),
+            **{
+                field: editor.value()
+                for field, editor in self.input_speed_fields.items()
+            },
+        )
+        self._on_operator_input_config_changed(config)
+        self.input_status_label.setText("Параметры управления применены.")
+
+    def _begin_input_capture(self, action: str, slot: int) -> None:
+        button = self.input_binding_buttons[(action, slot)]
+        button.setText("Ожидание ввода…")
+        self.input_status_label.setText("Нажмите/отклоните орган управления; Esc — отмена.")
+        self._on_capture_input_binding(action, slot)
+
+    def _clear_input_binding(self, action: str, slot: int) -> None:
+        self._replace_input_binding(action, slot, None)
+
+    def _replace_input_binding(
+        self, action: str, slot: int, binding: InputBindingConfig | None
+    ) -> None:
+        current_action = getattr(self._operator_input_config.bindings, action)
+        next_action = replace(current_action, **{f"binding_{slot}": binding})
+        bindings = replace(self._operator_input_config.bindings, **{action: next_action})
+        self._on_operator_input_config_changed(
+            replace(self._operator_input_config, bindings=bindings)
+        )
+
+    def _reset_input_action(self, action: str) -> None:
+        defaults = InputBindingsConfig()
+        bindings = replace(
+            self._operator_input_config.bindings,
+            **{action: getattr(defaults, action)},
+        )
+        self._on_operator_input_config_changed(
+            replace(self._operator_input_config, bindings=bindings)
+        )
+
+    def _reset_all_input_bindings(self) -> None:
+        self._on_operator_input_config_changed(
+            replace(self._operator_input_config, bindings=InputBindingsConfig())
+        )
+
+    def _refresh_input_conflicts(self, config: OperatorInputConfig) -> None:
+        uses: dict[InputBindingConfig, list[str]] = {}
+        for action, title in _INPUT_ACTIONS:
+            action_bindings = getattr(config.bindings, action)
+            for slot in (1, 2):
+                binding = getattr(action_bindings, f"binding_{slot}")
+                if binding is not None:
+                    uses.setdefault(binding, []).append(f"{title} [{slot}]")
+        conflicts = [names for names in uses.values() if len(names) > 1]
+        if not conflicts:
+            self.input_conflict_label.setText("Конфликты назначений: нет")
+            return
+        details = "; ".join(" = ".join(names) for names in conflicts)
+        self.input_conflict_label.setText(f"Конфликт назначений: {details}")
+
+    @staticmethod
+    def _format_input_binding(binding: InputBindingConfig | None) -> str:
+        if binding is None:
+            return "Не назначено"
+        if isinstance(binding, KeyboardKeyBindingConfig):
+            return f"Клавиша {binding.key}"
+        if isinstance(binding, MouseButtonBindingConfig):
+            names = {
+                "left": "левая",
+                "right": "правая",
+                "middle": "средняя",
+                "back": "назад",
+                "forward": "вперёд",
+            }
+            return f"Мышь: {names.get(binding.button, binding.button)}"
+        if isinstance(binding, JoystickButtonBindingConfig):
+            return f"{binding.device_name}: кнопка {binding.button + 1}"
+        if isinstance(binding, JoystickAxisBindingConfig):
+            sign = "−" if binding.direction is AxisDirection.NEGATIVE else "+"
+            return f"{binding.device_name}: ось {binding.axis + 1}{sign}"
+        if isinstance(binding, JoystickHatBindingConfig):
+            direction = {
+                HatDirection.LEFT: "влево",
+                HatDirection.RIGHT: "вправо",
+                HatDirection.UP: "вверх",
+                HatDirection.DOWN: "вниз",
+            }[binding.direction]
+            return f"{binding.device_name}: D-pad {direction}"
+        raise TypeError(f"unsupported input binding: {type(binding).__name__}")
 
     def set_tracking_diagnostics(
         self,

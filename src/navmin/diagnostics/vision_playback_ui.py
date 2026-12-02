@@ -407,7 +407,8 @@ class VisionPlaybackWindow(QMainWindow):
         options = self.session.options
         backend = options.backend.value
         if options.profile is not None:
-            backend = f"{backend} ({options.profile})"
+            rev6 = " + REV6" if options.experimental_rev6 else ""
+            backend = f"{backend} ({options.profile}{rev6})"
         self._status_values["backend"].setText(backend)
         self._status_values["frame"].setText(
             "—" if self.displayed_frame_id is None else str(self.displayed_frame_id)

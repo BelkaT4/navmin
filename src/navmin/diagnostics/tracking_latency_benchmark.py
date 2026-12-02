@@ -429,6 +429,7 @@ def _run_case(
             real_error,
             now_s=receive_time_ms / 1000.0,
             proportional_offset=prediction,
+            integral_offset=prediction,
             feed_forward=ff,
         )
 
@@ -444,6 +445,7 @@ def _run_case(
             real_error,
             now_s=receive_time_ms / 1000.0,
             proportional_offset=true_prediction,
+            integral_offset=true_prediction,
             feed_forward=true_ff,
         )
 

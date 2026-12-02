@@ -13,6 +13,8 @@ dependencies = [
     "pyserial>=3.5",
     "opencv-python>=4.8",
     "PyQt6>=6.5",
+    "PySDL2>=0.9.17,<1",
+    "pysdl2-dll>=2.32.10,<3",
     "pygobject>=3.58.0",
 ]
 

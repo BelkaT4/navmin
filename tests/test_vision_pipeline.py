@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from threading import Event, Lock, Thread, current_thread
-from typing import Self
+from typing import ClassVar, Self
 
 import cv2
 import numpy as np
@@ -520,6 +520,37 @@ def test_tracking_diagnostics_are_latest_only_exact_frame_bound_and_reset() -> N
 
     pipeline.start()
     assert pipeline.latest_tracking_diagnostics.get() is None
+
+
+def test_frame_process_event_reports_rev6_separately_from_day_profile(
+    monkeypatch,
+) -> None:
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def capture_event(_logger, event_name: str, **fields) -> None:
+        events.append((event_name, fields))
+
+    class _Snapshot:
+        profile = "day"
+        integration_settings: ClassVar[dict[str, bool]] = {"experimental_rev6": True}
+
+    processor = _RecordingProcessor()
+    processor.settings_snapshot = _Snapshot()  # type: ignore[attr-defined]
+    monkeypatch.setattr(pipeline_module, "emit_event", capture_event)
+    pipeline = VisionPipeline(
+        camera=CameraRole.OVERVIEW,
+        corrector=overview_corrector(overview_calibration()),
+        processor=processor,
+        timestamp_clock_ns=_Clock(),
+    )
+    pipeline.start()
+    pipeline.submit_decoded_frame(source_frame(1))
+
+    assert pipeline.process_latest() is not None
+
+    payload = next(fields for name, fields in events if name == "FRAME_PROCESS")
+    assert payload["processor_profile"] == "day"
+    assert payload["experimental_rev6"] is True
 
 
 def test_verbose_tracking_event_includes_rev5_diagnostics(monkeypatch) -> None:

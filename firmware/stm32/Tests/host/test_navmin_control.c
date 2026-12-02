@@ -73,7 +73,8 @@ typedef struct {
 } driver_sink_t;
 
 typedef struct {
-    uint8_t bytes[RESPONSE_CAPACITY][NAVMIN_MIN_RESPONSE_LENGTH];
+    uint8_t bytes[RESPONSE_CAPACITY][NAVMIN_MAX_RESPONSE_LENGTH];
+    uint8_t lengths[RESPONSE_CAPACITY];
     unsigned count;
 } response_log_t;
 
@@ -466,8 +467,10 @@ static void capture_response(
     response_log_t *log = context;
 
     ASSERT_TRUE(log->count < RESPONSE_CAPACITY);
-    ASSERT_EQ_U32(NAVMIN_MIN_RESPONSE_LENGTH, response_length);
+    ASSERT_TRUE(response_length >= NAVMIN_MIN_RESPONSE_LENGTH);
+    ASSERT_TRUE(response_length <= NAVMIN_MAX_RESPONSE_LENGTH);
     memcpy(log->bytes[log->count], response, response_length);
+    log->lengths[log->count] = response_length;
     ++log->count;
 }
 
@@ -1289,6 +1292,7 @@ static void test_protocol_set_velocity_retry_timestamp_and_fresh_request(void)
     probe.emergency_count = 0U;
     executor.context = &probe;
     executor.emergency_stop = probe_emergency;
+    executor.get_status = NULL;
     executor.execute_command = probe_execute;
     navmin_protocol_init(&protocol, 0U, executor);
 
@@ -1674,6 +1678,77 @@ static void test_relative_motor_off_emergency_and_motor_on_do_not_restore_target
     ASSERT_TRUE(sink.enabled);
 }
 
+static void test_status_snapshot_is_atomic_read_only_and_reports_motion(void)
+{
+    driver_sink_t sink;
+    navmin_control_t control = make_control(&sink);
+    navmin_control_status_t status;
+    unsigned enter_before;
+    unsigned exit_before;
+    uint32_t setpoint_time;
+
+    enter_before = sink.critical_enter_count;
+    exit_before = sink.critical_exit_count;
+    ASSERT_TRUE(navmin_control_get_status(&control, &status));
+    ASSERT_TRUE(!status.configured);
+    ASSERT_TRUE(!status.motors_on);
+    ASSERT_TRUE(!status.motion_active);
+    ASSERT_EQ_U32(enter_before + 1U, sink.critical_enter_count);
+    ASSERT_EQ_U32(exit_before + 1U, sink.critical_exit_count);
+
+    configure_and_motor_on(&control, 1000U, 100000U, 500U);
+    ASSERT_TRUE(navmin_control_get_status(&control, &status));
+    ASSERT_TRUE(status.configured);
+    ASSERT_TRUE(status.motors_on);
+    ASSERT_TRUE(!status.motion_active);
+
+    ASSERT_EQ_U32(NAVMIN_RESULT_OK, set_velocity_direct(&control, 250, 0, 1234U));
+    setpoint_time = control.last_velocity_setpoint_ms;
+    ASSERT_TRUE(navmin_control_get_status(&control, &status));
+    ASSERT_TRUE(status.motion_active);
+    ASSERT_TRUE(control.velocity_watchdog_armed);
+    ASSERT_EQ_U32(setpoint_time, control.last_velocity_setpoint_ms);
+
+    navmin_control_emergency_stop(&control);
+    ASSERT_TRUE(navmin_control_get_status(&control, &status));
+    ASSERT_TRUE(!status.motion_active);
+    ASSERT_TRUE(status.motors_on);
+
+    control.relative_target_present = true;
+    ASSERT_TRUE(navmin_control_get_status(&control, &status));
+    ASSERT_TRUE(status.motion_active);
+}
+
+static void test_protocol_get_status_uses_control_snapshot_flags(void)
+{
+    driver_sink_t sink;
+    navmin_control_t control = make_control(&sink);
+    navmin_protocol_t protocol;
+    response_log_t log = {0};
+    uint8_t request[8];
+    uint32_t now = 0U;
+    size_t length;
+
+    configure_and_motor_on(&control, 1000U, 100000U, 500U);
+    control.relative_target_present = true;
+    navmin_protocol_init(
+        &protocol,
+        0U,
+        navmin_control_protocol_executor(&control));
+
+    length = build_request(request, 0U, NAVMIN_COMMAND_GET_STATUS, NULL, 0U);
+    feed_frame(&protocol, &log, request, length, &now);
+
+    ASSERT_EQ_U32(1U, log.count);
+    ASSERT_EQ_U32(NAVMIN_MAX_RESPONSE_LENGTH, log.lengths[0]);
+    ASSERT_EQ_U32(NAVMIN_RESULT_OK, log.bytes[0][6]);
+    ASSERT_EQ_U32(
+        NAVMIN_STATUS_FLAG_MOTORS_ON |
+            NAVMIN_STATUS_FLAG_CONFIGURED |
+            NAVMIN_STATUS_FLAG_MOTION_ACTIVE,
+        log.bytes[0][7]);
+}
+
 static void test_protocol_move_relative_exact_retry_does_not_rebase_but_fresh_request_does(void)
 {
     driver_sink_t sink;
@@ -1695,6 +1770,7 @@ static void test_protocol_move_relative_exact_retry_does_not_rebase_but_fresh_re
     probe.emergency_count = 0U;
     executor.context = &probe;
     executor.emergency_stop = probe_emergency;
+    executor.get_status = NULL;
     executor.execute_command = probe_execute;
     navmin_protocol_init(&protocol, 0U, executor);
 
@@ -1822,6 +1898,7 @@ static void test_protocol_exact_retries_do_not_repeat_control_side_effects(void)
     probe.emergency_count = 0U;
     executor.context = &probe;
     executor.emergency_stop = probe_emergency;
+    executor.get_status = NULL;
     executor.execute_command = probe_execute;
     navmin_protocol_init(&protocol, 0U, executor);
 
@@ -1879,11 +1956,13 @@ int main(void)
     test_relative_and_velocity_behaviour_replace_each_other_without_watchdog_leak();
     test_relative_planner_uses_dynamic_config_limits();
     test_relative_motor_off_emergency_and_motor_on_do_not_restore_target();
+    test_status_snapshot_is_atomic_read_only_and_reports_motion();
+    test_protocol_get_status_uses_control_snapshot_flags();
     test_protocol_move_relative_exact_retry_does_not_rebase_but_fresh_request_does();
     test_deferred_baud_command_does_not_fake_success();
     test_protocol_integration_set_config_motor_on_motor_off();
     test_protocol_exact_retries_do_not_repeat_control_side_effects();
 
-    puts("navmin firmware control host tests: PASS (34 cases)");
+    puts("navmin firmware control host tests: PASS (36 cases)");
     return EXIT_SUCCESS;
 }

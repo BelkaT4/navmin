@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 
 import pytest
 
@@ -27,7 +28,7 @@ from navmin.contracts import CameraRole, DistanceSource
 
 def _valid_config() -> dict:
     return {
-        "schema-version": 8,
+        "schema-version": 9,
         "vision": {
             "processing-scope": "main-only",
             "cameras": {
@@ -176,6 +177,40 @@ def _valid_config() -> dict:
                 "auto-select-candidate-on-first-click": False,
                 "candidate-click-tolerance-px": 15,
             },
+            "input": {
+                "enabled": False,
+                "deadzone": 0.10,
+                "full-max-speed-x-deg-s": 50.0,
+                "full-max-speed-y-deg-s": 50.0,
+                "trim-max-speed-x-deg-s": 10.0,
+                "trim-max-speed-y-deg-s": 10.0,
+                "bindings": {
+                    "left": {
+                        "binding-1": {"type": "keyboard-key", "key": "A"},
+                        "binding-2": None,
+                    },
+                    "right": {
+                        "binding-1": {"type": "keyboard-key", "key": "D"},
+                        "binding-2": None,
+                    },
+                    "up": {
+                        "binding-1": {"type": "keyboard-key", "key": "W"},
+                        "binding-2": None,
+                    },
+                    "down": {
+                        "binding-1": {"type": "keyboard-key", "key": "S"},
+                        "binding-2": None,
+                    },
+                    "toggle-control-mode": {
+                        "binding-1": {"type": "keyboard-key", "key": "M"},
+                        "binding-2": None,
+                    },
+                    "crosshair-action": {
+                        "binding-1": {"type": "keyboard-key", "key": "Space"},
+                        "binding-2": None,
+                    },
+                },
+            },
         },
     }
 
@@ -184,10 +219,10 @@ def _write_json(path, data) -> None:
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
-def test_valid_schema_v8_builds_typed_immutable_snapshot() -> None:
+def test_valid_schema_v9_builds_typed_immutable_snapshot() -> None:
     config = parse_config(_valid_config())
 
-    assert config.schema_version == 8
+    assert config.schema_version == 9
     assert (
         config.vision.cameras.overview.calibration_file == "calibration/overview.json"
     )
@@ -196,6 +231,7 @@ def test_valid_schema_v8_builds_typed_immutable_snapshot() -> None:
     assert config.vision.distance.source is DistanceSource.MANUAL
     assert config.ui.default_camera is CameraRole.OVERVIEW
     assert config.ui.show_stereo_right_camera
+    assert config.ui.vt11.experimental_rev6
     assert not config.ui.vt11.low_light_blur_mode
     assert not config.ui.vt11.auto_select_candidate_on_first_click
     assert config.ui.vt11.candidate_click_tolerance_px == 15
@@ -212,6 +248,16 @@ def test_valid_schema_v8_builds_typed_immutable_snapshot() -> None:
 
     with pytest.raises(FrozenInstanceError):
         config.tracking_control.velocity_estimator.window_ms = 10  # type: ignore[misc]
+
+
+def test_packaged_day_and_thermal_configs_use_explicit_vt11_profiles() -> None:
+    root = Path(__file__).resolve().parents[1]
+    day = load_config(root / "config" / "day" / "navmin.json")
+    thermal = load_config(root / "config" / "thermal" / "navmin.json")
+
+    assert day.vision.cameras.overview.vision_processor_profile == "day"
+    assert day.vision.cameras.stereo_left.vision_processor_profile == "day"
+    assert thermal.vision.cameras.stereo_left.vision_processor_profile == "thermal"
 
 
 def test_tracking_control_round_trips_through_mapping() -> None:
@@ -231,7 +277,7 @@ def test_stereo_right_is_valid_default_camera_and_round_trips() -> None:
     assert parse_config(config_to_mapping(config)) == config
 
 
-def test_schema_v8_requires_tracking_control_and_rejects_old_pixel_lead() -> None:
+def test_schema_v9_requires_tracking_control_and_rejects_old_pixel_lead() -> None:
     missing = _valid_config()
     missing.pop("tracking-control")
     with pytest.raises(ConfigValidationError) as exc_info:
@@ -422,12 +468,13 @@ def test_schema_v4_migrates_tracking_visualization_defaults_in_memory() -> None:
     data["aiming"]["aim-points"].pop("stereo-right")
     data["ui"].pop("show-stereo-right-camera")
     data["ui"].pop("vt11")
+    data["ui"].pop("input")
     data["tracking-control"]["prediction"]["max-angle-x-deg"] = 1.0
     data["tracking-control"]["prediction"]["max-angle-y-deg"] = 1.0
 
     config = parse_config(data)
 
-    assert config.schema_version == 8
+    assert config.schema_version == 9
     assert not config.tracking_visualization.show_search_region
     assert not config.tracking_visualization.show_best_candidate
     assert not config.tracking_visualization.show_control_prediction
@@ -443,10 +490,11 @@ def test_schema_v6_migrates_ui_profiles_and_right_aim_point_in_memory() -> None:
     data["aiming"]["aim-points"].pop("stereo-right")
     data["ui"].pop("show-stereo-right-camera")
     data["ui"].pop("vt11")
+    data["ui"].pop("input")
 
     config = parse_config(data)
 
-    assert config.schema_version == 8
+    assert config.schema_version == 9
     assert config.vision.cameras.overview.vision_processor_profile == "default"
     assert config.aiming.aim_points.stereo_right == AimPointConfig(None, None)
     assert config.ui.show_stereo_right_camera
@@ -456,16 +504,116 @@ def test_schema_v7_migrates_vt11_ui_defaults_in_memory() -> None:
     data = _valid_config()
     data["schema-version"] = 7
     data["ui"].pop("vt11")
+    data["ui"].pop("input")
 
     config = parse_config(data)
 
-    assert config.schema_version == 8
+    assert config.schema_version == 9
+    assert config.ui.vt11.experimental_rev6
     assert not config.ui.vt11.low_light_blur_mode
     assert not config.ui.vt11.auto_select_candidate_on_first_click
     assert config.ui.vt11.candidate_click_tolerance_px == 15
 
 
-def test_schema_v8_requires_vt11_ui_preferences() -> None:
+def test_schema_v8_migrates_operator_input_defaults_disabled() -> None:
+    data = _valid_config()
+    data["schema-version"] = 8
+    data["ui"].pop("input")
+
+    config = parse_config(data)
+
+    assert config.schema_version == 9
+    assert not config.ui.input.enabled
+    assert config.ui.input.deadzone == 0.10
+    assert config.ui.input.full_max_speed_x_deg_s == 50.0
+    assert config.ui.input.full_max_speed_y_deg_s == 50.0
+    assert config.ui.input.trim_max_speed_x_deg_s == 10.0
+    assert config.ui.input.trim_max_speed_y_deg_s == 10.0
+    assert config.ui.input.bindings.left.binding_1.key == "A"
+    assert config.ui.input.bindings.right.binding_1.key == "D"
+    assert config.ui.input.bindings.up.binding_1.key == "W"
+    assert config.ui.input.bindings.down.binding_1.key == "S"
+    assert config.ui.input.bindings.toggle_control_mode.binding_1.key == "M"
+    assert config.ui.input.bindings.crosshair_action.binding_1.key == "Space"
+
+
+def test_schema_v9_requires_operator_input_preferences() -> None:
+    data = _valid_config()
+    data["ui"].pop("input")
+
+    with pytest.raises(ConfigValidationError) as exc_info:
+        parse_config(data)
+
+    assert exc_info.value.path == "ui.input"
+
+
+def test_schema_v9_operator_input_round_trip_supports_all_binding_kinds() -> None:
+    data = _valid_config()
+    data["ui"]["input"]["enabled"] = True
+    data["ui"]["input"]["bindings"]["left"]["binding-2"] = {
+        "type": "mouse-button",
+        "button": "left",
+    }
+    data["ui"]["input"]["bindings"]["right"]["binding-2"] = {
+        "type": "joystick-button",
+        "device-guid": "03000000-test-guid",
+        "device-name": "Test Stick",
+        "button": 2,
+    }
+    data["ui"]["input"]["bindings"]["up"]["binding-2"] = {
+        "type": "joystick-axis",
+        "device-guid": "03000000-test-guid",
+        "device-name": "Test Stick",
+        "axis": 1,
+        "direction": "negative",
+    }
+    data["ui"]["input"]["bindings"]["down"]["binding-2"] = {
+        "type": "joystick-hat",
+        "device-guid": "03000000-test-guid",
+        "device-name": "Test Stick",
+        "hat": 0,
+        "direction": "down",
+    }
+
+    config = parse_config(data)
+
+    assert config.ui.input.enabled
+    assert config_to_mapping(config)["ui"]["input"] == data["ui"]["input"]
+    assert parse_config(config_to_mapping(config)) == config
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected_path"),
+    [
+        (
+            lambda data: data["ui"]["input"].__setitem__("deadzone", 1.0),
+            "ui.input.deadzone",
+        ),
+        (
+            lambda data: data["ui"]["input"].__setitem__(
+                "trim-max-speed-x-deg-s", 0
+            ),
+            "ui.input.trim-max-speed-x-deg-s",
+        ),
+        (
+            lambda data: data["ui"]["input"]["bindings"]["left"][
+                "binding-1"
+            ].__setitem__("key", ""),
+            "ui.input.bindings.left.binding-1.key",
+        ),
+    ],
+)
+def test_schema_v9_validates_operator_input(mutate, expected_path) -> None:
+    data = _valid_config()
+    mutate(data)
+
+    with pytest.raises(ConfigValidationError) as exc_info:
+        parse_config(data)
+
+    assert exc_info.value.path == expected_path
+
+
+def test_schema_v9_requires_vt11_ui_preferences() -> None:
     data = _valid_config()
     data["ui"].pop("vt11")
 
@@ -476,7 +624,7 @@ def test_schema_v8_requires_vt11_ui_preferences() -> None:
 
 
 @pytest.mark.parametrize("value", [-1, 51, True, 3.5])
-def test_schema_v8_validates_vt11_candidate_click_tolerance(value) -> None:
+def test_schema_v9_validates_vt11_candidate_click_tolerance(value) -> None:
     data = _valid_config()
     data["ui"]["vt11"]["candidate-click-tolerance-px"] = value
 
@@ -486,9 +634,10 @@ def test_schema_v8_validates_vt11_candidate_click_tolerance(value) -> None:
     assert exc_info.value.path == "ui.vt11.candidate-click-tolerance-px"
 
 
-def test_schema_v8_vt11_ui_preferences_round_trip() -> None:
+def test_schema_v9_vt11_ui_preferences_round_trip() -> None:
     data = _valid_config()
     data["ui"]["vt11"] = {
+        "experimental-rev6": False,
         "low-light-blur-mode": True,
         "auto-select-candidate-on-first-click": True,
         "candidate-click-tolerance-px": 27,
@@ -497,13 +646,14 @@ def test_schema_v8_vt11_ui_preferences_round_trip() -> None:
     config = parse_config(data)
     mapped = config_to_mapping(config)
 
+    assert not config.ui.vt11.experimental_rev6
     assert config.ui.vt11.low_light_blur_mode
     assert config.ui.vt11.auto_select_candidate_on_first_click
     assert config.ui.vt11.candidate_click_tolerance_px == 27
     assert mapped["ui"]["vt11"] == data["ui"]["vt11"]
 
 
-def test_schema_v8_requires_tracking_visualization_section() -> None:
+def test_schema_v9_requires_tracking_visualization_section() -> None:
     data = _valid_config()
     data.pop("tracking-visualization")
 
@@ -522,14 +672,15 @@ def test_schema_v5_migrates_recording_default_in_memory() -> None:
     data["aiming"]["aim-points"].pop("stereo-right")
     data["ui"].pop("show-stereo-right-camera")
     data["ui"].pop("vt11")
+    data["ui"].pop("input")
 
     config = parse_config(data)
 
-    assert config.schema_version == 8
+    assert config.schema_version == 9
     assert config.recording.directory == "recordings"
 
 
-def test_schema_v8_requires_recording_section() -> None:
+def test_schema_v9_requires_recording_section() -> None:
     data = _valid_config()
     data.pop("recording")
 
@@ -650,7 +801,7 @@ def test_missing_or_invalid_schema_version_is_validation_error(mutation, path) -
     assert not isinstance(exc_info.value, UnsupportedConfigSchemaError)
 
 
-@pytest.mark.parametrize("unsupported", [1, 2, 3, 9])
+@pytest.mark.parametrize("unsupported", [1, 2, 3, 10])
 def test_unsupported_schema_is_distinct_error(unsupported: int) -> None:
     data = _valid_config()
     data["schema-version"] = unsupported
@@ -660,7 +811,7 @@ def test_unsupported_schema_is_distinct_error(unsupported: int) -> None:
 
     assert exc_info.value.path == "schema-version"
     assert exc_info.value.actual == unsupported
-    assert "expected 8" in str(exc_info.value)
+    assert "expected 9" in str(exc_info.value)
 
 
 @pytest.mark.parametrize(
@@ -818,7 +969,7 @@ def test_repository_defaults_parse_with_production_loaders() -> None:
     stereo = load_stereo_calibration(defaults / "calibration" / "stereo.json")
     imu = ImuCalibration.load(defaults / "calibration" / "imu.json")
 
-    assert config.schema_version == 8
+    assert config.schema_version == 9
     assert (
         config.vision.cameras.overview.calibration_file == "calibration/overview.json"
     )
@@ -1062,7 +1213,7 @@ def test_config_manager_publishes_but_does_not_own_restart_reconnect_actions(
     assert not hasattr(manager, "reconnect")
 
 
-def test_rtp_timestamp_mode_defaults_to_receive_time_for_schema_v8() -> None:
+def test_rtp_timestamp_mode_defaults_to_receive_time_for_schema_v9() -> None:
     config = parse_config(_valid_config())
 
     assert (
@@ -1144,7 +1295,7 @@ def test_rtsp_config_round_trip_preserves_source_specific_fields(tmp_path) -> No
     save_config(path, config)
 
     saved = json.loads(path.read_text(encoding="utf-8"))
-    assert saved["schema-version"] == 8
+    assert saved["schema-version"] == 9
     assert (
         saved["vision"]["cameras"]["overview"]["source"]
         == data["vision"]["cameras"]["overview"]["source"]
@@ -1288,6 +1439,10 @@ def test_change_metadata_reports_only_fixed_architecture_classification() -> Non
         "ui.vt11.low-light-blur-mode",
         "ui.vt11.auto-select-candidate-on-first-click",
         "ui.vt11.candidate-click-tolerance-px",
+        "ui.input.enabled",
+        "ui.input.deadzone",
+        "ui.input.full-max-speed-x-deg-s",
+        "ui.input.bindings.left.binding-1.key",
     ],
 )
 def test_tracking_control_runtime_fields_are_dynamic(path: str) -> None:

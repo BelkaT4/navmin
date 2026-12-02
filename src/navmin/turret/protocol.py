@@ -48,6 +48,7 @@ class PayloadFormatError(ProtocolError):
 
 class CommandCode(IntEnum):
     PING = 0x02
+    GET_STATUS = 0x03
     SET_CONFIG = 0x10
     SET_BAUDRATE = 0x11
     MOVE_RELATIVE = 0x20
@@ -145,6 +146,18 @@ class SetVelocityPayload:
         require_int32(self.velocity_y_steps_s, name="velocity_y_steps_s")
 
 
+@dataclass(frozen=True)
+class TurretStatus:
+    motors_on: bool
+    configured: bool
+    motion_active: bool
+
+    def __post_init__(self) -> None:
+        for field_name in ("motors_on", "configured", "motion_active"):
+            if not isinstance(getattr(self, field_name), bool):
+                raise ProtocolValueError(f"{field_name} must be a boolean")
+
+
 type RequestPayload = (
     SetConfigPayload
     | SetBaudratePayload
@@ -155,6 +168,7 @@ type RequestPayload = (
 
 _PAYLOAD_TYPE_BY_COMMAND: dict[CommandCode, type[object] | None] = {
     CommandCode.PING: None,
+    CommandCode.GET_STATUS: None,
     CommandCode.SET_CONFIG: SetConfigPayload,
     CommandCode.SET_BAUDRATE: SetBaudratePayload,
     CommandCode.MOVE_RELATIVE: MoveRelativePayload,
@@ -166,6 +180,7 @@ _PAYLOAD_TYPE_BY_COMMAND: dict[CommandCode, type[object] | None] = {
 
 _PAYLOAD_LENGTH_BY_COMMAND: dict[CommandCode, int] = {
     CommandCode.PING: 0,
+    CommandCode.GET_STATUS: 0,
     CommandCode.SET_CONFIG: 20,
     CommandCode.SET_BAUDRATE: 4,
     CommandCode.MOVE_RELATIVE: 8,
@@ -201,6 +216,7 @@ class ProtocolResponse:
     request_id: int
     command: CommandCode
     result: ResultCode
+    status: TurretStatus | None = None
 
     def __post_init__(self) -> None:
         require_uint16(self.request_id, name="request_id")
@@ -208,6 +224,13 @@ class ProtocolResponse:
             raise UnsupportedCommandCodeError("command must be a v1 CommandCode")
         if not isinstance(self.result, ResultCode):
             raise UnsupportedResultCodeError("result must be a v1 ResultCode")
+        if self.command is CommandCode.GET_STATUS and self.result is ResultCode.OK:
+            if not isinstance(self.status, TurretStatus):
+                raise PayloadFormatError("GET_STATUS OK response requires TurretStatus")
+        elif self.status is not None:
+            raise PayloadFormatError(
+                "response status is only valid for successful GET_STATUS"
+            )
 
 
 def crc16_modbus(data: bytes | bytearray | memoryview) -> int:
@@ -263,12 +286,27 @@ def encode_request(request: ProtocolRequest) -> bytes:
     return START_BYTES + crc_input + pack("<H", crc)
 
 
+def _encode_status(status: TurretStatus) -> bytes:
+    flags = 0
+    if status.motors_on:
+        flags |= 0x01
+    if status.configured:
+        flags |= 0x02
+    if status.motion_active:
+        flags |= 0x04
+    return bytes((flags,))
+
+
 def encode_response(response: ProtocolResponse) -> bytes:
-    length = MIN_RESPONSE_LENGTH
+    payload = b""
+    if response.status is not None:
+        payload = _encode_status(response.status)
+    length = MIN_RESPONSE_LENGTH + len(payload)
     crc_input = (
         bytes((length,))
         + pack("<H", response.request_id)
         + bytes((response.command, response.result))
+        + payload
     )
     crc = crc16_modbus(crc_input)
     return START_BYTES + crc_input + pack("<H", crc)
@@ -351,17 +389,43 @@ def decode_request(frame: bytes | bytearray | memoryview) -> ProtocolRequest:
     return ProtocolRequest(request_id=request_id, command=command, payload=payload)
 
 
+def _decode_status(payload: bytes) -> TurretStatus:
+    if len(payload) != 1:
+        raise FrameFormatError(
+            f"GET_STATUS response payload must be 1 byte, got {len(payload)}"
+        )
+    flags = payload[0]
+    if flags & ~0x07:
+        raise FrameFormatError(
+            f"GET_STATUS response contains unknown status flags 0x{flags:02X}"
+        )
+    return TurretStatus(
+        motors_on=bool(flags & 0x01),
+        configured=bool(flags & 0x02),
+        motion_active=bool(flags & 0x04),
+    )
+
+
 def decode_response(frame: bytes | bytearray | memoryview) -> ProtocolResponse:
     raw = _as_frame_bytes(frame)
     _validate_frame(raw, minimum_length=MIN_RESPONSE_LENGTH)
-    if raw[7:-2]:
-        raise FrameFormatError(
-            "response EVENTS section must be empty in protocol v1"
-        )
     request_id = int.from_bytes(raw[3:5], "little")
     command = _decode_command(raw[5])
     result = _decode_result(raw[6])
-    return ProtocolResponse(request_id=request_id, command=command, result=result)
+    payload = raw[7:-2]
+    status = None
+    if command is CommandCode.GET_STATUS and result is ResultCode.OK:
+        status = _decode_status(payload)
+    elif payload:
+        raise FrameFormatError(
+            "response payload is only allowed for successful GET_STATUS"
+        )
+    return ProtocolResponse(
+        request_id=request_id,
+        command=command,
+        result=result,
+        status=status,
+    )
 
 
 __all__ = [
@@ -387,6 +451,7 @@ __all__ = [
     "SetBaudratePayload",
     "SetConfigPayload",
     "SetVelocityPayload",
+    "TurretStatus",
     "UnsupportedCommandCodeError",
     "UnsupportedResultCodeError",
     "crc16_modbus",

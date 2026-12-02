@@ -17,6 +17,8 @@ from navmin.contracts import (
     ConfigUpdate,
     MotorState,
     MoveRelativeCommand,
+    OperatorControlMode,
+    OperatorMotionSample,
     TargetRef,
     TrackingControlSample,
     TurretControlMode,
@@ -78,6 +80,16 @@ class TurretController:
         self._target: TargetRef | None = None
         self._last_tracking_time_s: float | None = None
         self._last_applied_tracking_velocity: AxisVelocitySetpoint | None = None
+        self._pending_tracking_velocity: AxisVelocitySetpoint | None = None
+        self._operator_motion = OperatorMotionSample(
+            enabled=False,
+            mode=OperatorControlMode.TRIM,
+            velocity_x_deg_s=0.0,
+            velocity_y_deg_s=0.0,
+            timestamp_ns=0,
+        )
+        self._operator_armed = False
+        self._operator_manual_active = False
         self._next_control_id = 1
         self._pid_x = AxisPid(
             self._x_gains(config.controller),
@@ -117,6 +129,127 @@ class TurretController:
             raise TypeError("command must be MoveRelativeCommand")
         self._pending_motion = command
 
+    def submit_operator_motion(self, sample: OperatorMotionSample) -> bool:
+        """Apply one current manual-input sample without creating a second I/O path."""
+        self._validate_operator_motion(sample)
+        previous = self._operator_motion
+        if self._hal.motor_state is not MotorState.ON:
+            self._operator_motion = sample
+            self._operator_armed = False
+            self._operator_manual_active = False
+            return False
+        mode_changed = (
+            sample.enabled
+            and previous.enabled
+            and sample.mode is not previous.mode
+        )
+
+        if not sample.enabled:
+            self._operator_motion = sample
+            self._operator_armed = False
+            if self._control_mode is TurretControlMode.RELATIVE:
+                if self._operator_manual_active:
+                    self._operator_manual_active = False
+                    self._queue_operator_velocity(0.0, 0.0, sample.timestamp_ns)
+                    return True
+                return False
+            self._operator_manual_active = False
+            if previous.enabled and previous.mode is OperatorControlMode.FULL:
+                self._last_applied_tracking_velocity = None
+                self._pending_tracking_velocity = None
+                self._reset_pid()
+            if self._last_applied_tracking_velocity is not None:
+                self._queue_tracking_velocity(
+                    self._last_applied_tracking_velocity,
+                    timestamp_ns=sample.timestamp_ns,
+                    control_id=None,
+                )
+                return True
+            if previous.enabled:
+                self._queue_operator_velocity(0.0, 0.0, sample.timestamp_ns)
+                return True
+            return False
+
+        if mode_changed and self._control_mode is TurretControlMode.TRACKING:
+            self._last_applied_tracking_velocity = None
+            self._pending_tracking_velocity = None
+            self._reset_pid()
+
+        self._operator_motion = sample
+        neutral = self._operator_sample_neutral(sample)
+        if not self._operator_armed:
+            if neutral:
+                self._operator_armed = True
+                emit_event(
+                    _LOGGER,
+                    "OPERATOR_INPUT_STATE",
+                    source_instance="turret:controller",
+                    event_monotonic_ns=sample.timestamp_ns,
+                    state="armed",
+                    reason="neutral_observed",
+                    operator_control_mode=sample.mode.value,
+                    turret_control_mode=self._control_mode.value,
+                )
+            effective_x = 0.0
+            effective_y = 0.0
+        else:
+            effective_x = sample.velocity_x_deg_s
+            effective_y = sample.velocity_y_deg_s
+
+        if self._control_mode is TurretControlMode.RELATIVE:
+            active = not self._velocity_is_zero(effective_x, effective_y)
+            if active:
+                self._operator_manual_active = True
+                self._queue_operator_velocity(
+                    effective_x, effective_y, sample.timestamp_ns
+                )
+                return True
+            if self._operator_manual_active:
+                self._operator_manual_active = False
+                self._queue_operator_velocity(0.0, 0.0, sample.timestamp_ns)
+                return True
+            return False
+
+        was_manual_active = self._operator_manual_active
+        active = not self._velocity_is_zero(effective_x, effective_y)
+        self._operator_manual_active = active
+        if sample.mode is OperatorControlMode.FULL:
+            entering_full = (
+                not previous.enabled
+                or previous.mode is not OperatorControlMode.FULL
+            )
+            if entering_full:
+                self._last_applied_tracking_velocity = None
+                self._pending_tracking_velocity = None
+                self._reset_pid()
+            if active or entering_full or was_manual_active:
+                self._queue_operator_velocity(
+                    effective_x, effective_y, sample.timestamp_ns
+                )
+                return True
+            return False
+
+        base = self._pending_tracking_velocity or self._last_applied_tracking_velocity
+        if active:
+            if base is None:
+                self._queue_operator_velocity(
+                    effective_x, effective_y, sample.timestamp_ns
+                )
+            else:
+                self._queue_tracking_velocity(
+                    base, timestamp_ns=sample.timestamp_ns, control_id=None
+                )
+            return True
+        if was_manual_active:
+            if base is None:
+                self._queue_operator_velocity(0.0, 0.0, sample.timestamp_ns)
+            else:
+                self._queue_tracking_velocity(
+                    base, timestamp_ns=sample.timestamp_ns, control_id=None
+                )
+            return True
+        return False
+
     def submit_tracking_control(
         self, revision: int, sample: TrackingControlSample
     ) -> bool:
@@ -137,6 +270,17 @@ class TurretController:
             return False
 
         now = self._require_finite_time(self._clock())
+        if (
+            self._operator_motion.enabled
+            and self._operator_motion.mode is OperatorControlMode.FULL
+        ):
+            self._last_applied_tracking_velocity = None
+            self._pending_tracking_velocity = None
+            self._target = sample.target
+            self._last_tracking_time_s = now
+            self._last_processed_revision = revision
+            return True
+
         target_changed = self._target is not None and sample.target != self._target
         gap_exceeded = (
             self._last_tracking_time_s is not None
@@ -164,6 +308,11 @@ class TurretController:
                 if x_usable and prediction.enabled
                 else 0.0
             ),
+            integral_offset=(
+                sample.prediction_offset_x_deg
+                if x_usable and prediction.enabled
+                else 0.0
+            ),
             feed_forward=(
                 feed_forward.gain_x * sample.target_rate_x_deg_s
                 if x_usable and feed_forward.enabled
@@ -174,6 +323,11 @@ class TurretController:
             sample.real_error_y_deg,
             now_s=now,
             proportional_offset=(
+                sample.prediction_offset_y_deg
+                if y_usable and prediction.enabled
+                else 0.0
+            ),
+            integral_offset=(
                 sample.prediction_offset_y_deg
                 if y_usable and prediction.enabled
                 else 0.0
@@ -195,12 +349,20 @@ class TurretController:
             integrator_reset_reason=reset_reason,
         )
         previous_pending = self._pending_motion
-        self._pending_motion = AxisVelocitySetpoint(
+        tracking_velocity = AxisVelocitySetpoint(
             velocity_x_deg_s=velocity_x,
             velocity_y_deg_s=velocity_y,
             timestamp_ns=sample.observation_timestamp_ns,
             control_id=control_id,
         )
+        self._queue_tracking_velocity(
+            tracking_velocity,
+            timestamp_ns=sample.observation_timestamp_ns,
+            control_id=control_id,
+        )
+        pending = self._pending_motion
+        if not isinstance(pending, AxisVelocitySetpoint):
+            raise TypeError("tracking velocity composition did not produce a setpoint")
         emit_event(
             _LOGGER,
             "CONTROL_DECISION",
@@ -212,8 +374,8 @@ class TurretController:
                 else "send"
             ),
             command_type="SET_VELOCITY",
-            logical_velocity_x_deg_s=velocity_x,
-            logical_velocity_y_deg_s=velocity_y,
+            logical_velocity_x_deg_s=pending.velocity_x_deg_s,
+            logical_velocity_y_deg_s=pending.velocity_y_deg_s,
             replaced_control_id=(
                 previous_pending.control_id
                 if isinstance(previous_pending, AxisVelocitySetpoint)
@@ -276,6 +438,7 @@ class TurretController:
                     + (x_step.proportional_offset if x_usable else 0.0)
                 ),
                 "p_term_deg_s": x_step.p_term,
+                "i_error_deg": x_step.integral_error,
                 "i_term_deg_s": x_step.i_term,
                 "d_term_deg_s": x_step.d_term,
                 "ff_term_deg_s": x_step.feed_forward,
@@ -296,6 +459,7 @@ class TurretController:
                     + (y_step.proportional_offset if y_usable else 0.0)
                 ),
                 "p_term_deg_s": y_step.p_term,
+                "i_error_deg": y_step.integral_error,
                 "i_term_deg_s": y_step.i_term,
                 "d_term_deg_s": y_step.d_term,
                 "ff_term_deg_s": y_step.feed_forward,
@@ -335,18 +499,31 @@ class TurretController:
         self._last_processed_revision = revision
         if self._control_mode is not TurretControlMode.TRACKING:
             return False
+        if (
+            self._operator_motion.enabled
+            and self._operator_motion.mode is OperatorControlMode.FULL
+        ):
+            return False
         previous = self._last_applied_tracking_velocity
         if previous is None or self._hal.platform_motion_zero_settling:
             return False
 
         control_id = self._next_control_id
         self._next_control_id += 1
-        self._pending_motion = AxisVelocitySetpoint(
+        repeated = AxisVelocitySetpoint(
             velocity_x_deg_s=previous.velocity_x_deg_s,
             velocity_y_deg_s=previous.velocity_y_deg_s,
             timestamp_ns=previous.timestamp_ns,
             control_id=control_id,
         )
+        self._queue_tracking_velocity(
+            repeated,
+            timestamp_ns=previous.timestamp_ns,
+            control_id=control_id,
+        )
+        pending = self._pending_motion
+        if not isinstance(pending, AxisVelocitySetpoint):
+            raise TypeError("tracking repeat did not produce a velocity setpoint")
         emit_event(
             _LOGGER,
             "CONTROL_DECISION",
@@ -354,8 +531,8 @@ class TurretController:
             control_id=control_id,
             decision="repeat",
             command_type="SET_VELOCITY",
-            logical_velocity_x_deg_s=previous.velocity_x_deg_s,
-            logical_velocity_y_deg_s=previous.velocity_y_deg_s,
+            logical_velocity_x_deg_s=pending.velocity_x_deg_s,
+            logical_velocity_y_deg_s=pending.velocity_y_deg_s,
             replaced_control_id=previous.control_id,
             reason="target_temporarily_missing",
             pending_revision=revision,
@@ -371,6 +548,7 @@ class TurretController:
             return False
         pending = self._pending_motion
         self._pending_motion = None
+        self._pending_tracking_velocity = None
         self._last_applied_tracking_velocity = None
         if isinstance(pending, AxisVelocitySetpoint) and pending.control_id is not None:
             emit_event(
@@ -388,22 +566,86 @@ class TurretController:
             )
         self._reset_pid()
         self._last_processed_revision = revision
+        if (
+            self._control_mode is TurretControlMode.TRACKING
+            and self._operator_motion.enabled
+        ):
+            manual_x, manual_y = self._effective_operator_velocity()
+            self._queue_operator_velocity(
+                manual_x, manual_y, self._operator_motion.timestamp_ns
+            )
+        return True
+
+    def mark_operator_input_stale(self, timestamp_ns: int) -> bool:
+        """Drop only the manual contribution and require neutral re-arm."""
+        if isinstance(timestamp_ns, bool) or not isinstance(timestamp_ns, int):
+            raise TypeError("timestamp_ns must be an integer")
+        if timestamp_ns < 0:
+            raise ValueError("timestamp_ns must be non-negative")
+        if not self._operator_motion.enabled:
+            self._operator_armed = False
+            self._operator_manual_active = False
+            return False
+
+        was_manual_active = self._operator_manual_active
+        current = self._operator_motion
+        emit_event(
+            _LOGGER,
+            "OPERATOR_INPUT_STATE",
+            source_instance="turret:controller",
+            event_monotonic_ns=timestamp_ns,
+            state="stale",
+            reason="input_timeout",
+            operator_control_mode=current.mode.value,
+            turret_control_mode=self._control_mode.value,
+            manual_active=was_manual_active,
+        )
+        self._operator_motion = OperatorMotionSample(
+            enabled=True,
+            mode=current.mode,
+            velocity_x_deg_s=0.0,
+            velocity_y_deg_s=0.0,
+            timestamp_ns=timestamp_ns,
+        )
+        self._operator_armed = False
+        self._operator_manual_active = False
+        if not was_manual_active:
+            return False
+
+        if self._control_mode is TurretControlMode.RELATIVE:
+            self._queue_operator_velocity(0.0, 0.0, timestamp_ns)
+            return True
+        if current.mode is OperatorControlMode.FULL:
+            self._queue_operator_velocity(0.0, 0.0, timestamp_ns)
+            return True
+
+        base = self._last_applied_tracking_velocity
+        if base is None:
+            self._queue_operator_velocity(0.0, 0.0, timestamp_ns)
+        else:
+            self._queue_tracking_velocity(
+                base, timestamp_ns=timestamp_ns, control_id=None
+            )
         return True
 
     def flush_pending_motion(self) -> SessionResult | None:
         motion = self._pending_motion
+        pending_tracking = self._pending_tracking_velocity
         self._pending_motion = None
+        self._pending_tracking_velocity = None
         if motion is None:
             return None
         if isinstance(motion, MoveRelativeCommand):
             if self._control_mode is not TurretControlMode.RELATIVE:
                 raise ControllerModeError("pending relative motion in non-RELATIVE mode")
             return self._hal.move_relative(motion)
-        if self._control_mode is not TurretControlMode.TRACKING:
-            raise ControllerModeError("pending velocity motion in non-TRACKING mode")
         result = self._hal.set_velocity(motion)
-        if self._session_result_ok(result):
-            self._last_applied_tracking_velocity = motion
+        if (
+            pending_tracking is not None
+            and self._control_mode is TurretControlMode.TRACKING
+            and self._session_result_ok(result)
+        ):
+            self._last_applied_tracking_velocity = pending_tracking
         return result
 
     def set_control_mode(self, mode: TurretControlMode) -> SessionResult | None:
@@ -415,7 +657,9 @@ class TurretController:
             raise ControllerStateError("mode transition requires confirmed motor state")
 
         self._pending_motion = None
+        self._pending_tracking_velocity = None
         self._last_applied_tracking_velocity = None
+        self._operator_manual_active = False
         old_mode = self._control_mode
 
         if old_mode is TurretControlMode.TRACKING:
@@ -444,7 +688,9 @@ class TurretController:
 
     def stop_motion(self) -> SessionResult | None:
         self._pending_motion = None
+        self._pending_tracking_velocity = None
         self._last_applied_tracking_velocity = None
+        self._disarm_operator_motion()
         self._reset_pid()
         if self._hal.motor_state is MotorState.ON:
             return self._hal.set_velocity(self._zero_velocity())
@@ -457,7 +703,9 @@ class TurretController:
         if self._hal.motor_state is not MotorState.ON:
             raise ControllerStateError("calibration velocity requires MOTOR ON")
         self._pending_motion = None
+        self._pending_tracking_velocity = None
         self._last_applied_tracking_velocity = None
+        self._disarm_operator_motion()
         self._reset_pid()
         self._target = None
         self._last_tracking_time_s = None
@@ -465,26 +713,34 @@ class TurretController:
 
     def motor_off(self) -> SessionResult:
         self._pending_motion = None
+        self._pending_tracking_velocity = None
         self._last_applied_tracking_velocity = None
+        self._disarm_operator_motion()
         self._reset_pid()
         return self._hal.motor_off()
 
     def motor_on(self) -> SessionResult:
         # Never retain/replay a motion intent across a MOTOR_ON boundary.
         self._pending_motion = None
+        self._pending_tracking_velocity = None
         self._last_applied_tracking_velocity = None
+        self._disarm_operator_motion()
         return self._hal.motor_on()
 
     def emergency_stop(self) -> ProtocolResponse | None:
         self._pending_motion = None
+        self._pending_tracking_velocity = None
         self._last_applied_tracking_velocity = None
+        self._disarm_operator_motion()
         self._reset_pid()
         return self._hal.emergency_stop()
 
     def reset_for_transport_recovery(self) -> None:
         """Controller-side reset boundary; Stage 3D owns actual reconnect."""
         self._pending_motion = None
+        self._pending_tracking_velocity = None
         self._last_applied_tracking_velocity = None
+        self._disarm_operator_motion()
         self._reset_pid()
         self._hal.mark_transport_lost()
 
@@ -557,6 +813,114 @@ class TurretController:
         self._pid_y.reset()
         self._target = None
         self._last_tracking_time_s = None
+
+    def _queue_tracking_velocity(
+        self,
+        tracking: AxisVelocitySetpoint,
+        *,
+        timestamp_ns: int,
+        control_id: int | None,
+    ) -> None:
+        manual_x = 0.0
+        manual_y = 0.0
+        if (
+            self._operator_motion.enabled
+            and self._operator_motion.mode is OperatorControlMode.TRIM
+        ):
+            manual_x, manual_y = self._effective_operator_velocity()
+        final_x, final_y = self._limited_velocity(
+            tracking.velocity_x_deg_s + manual_x,
+            tracking.velocity_y_deg_s + manual_y,
+        )
+        self._pending_tracking_velocity = tracking
+        self._pending_motion = AxisVelocitySetpoint(
+            velocity_x_deg_s=final_x,
+            velocity_y_deg_s=final_y,
+            timestamp_ns=timestamp_ns,
+            control_id=control_id,
+        )
+
+    def _queue_operator_velocity(
+        self, velocity_x_deg_s: float, velocity_y_deg_s: float, timestamp_ns: int
+    ) -> None:
+        final_x, final_y = self._limited_velocity(
+            velocity_x_deg_s, velocity_y_deg_s
+        )
+        self._pending_tracking_velocity = None
+        self._pending_motion = AxisVelocitySetpoint(
+            velocity_x_deg_s=final_x,
+            velocity_y_deg_s=final_y,
+            timestamp_ns=timestamp_ns,
+        )
+
+    def _effective_operator_velocity(self) -> tuple[float, float]:
+        if not self._operator_motion.enabled or not self._operator_armed:
+            return 0.0, 0.0
+        return (
+            self._operator_motion.velocity_x_deg_s,
+            self._operator_motion.velocity_y_deg_s,
+        )
+
+    def _limited_velocity(
+        self, velocity_x_deg_s: float, velocity_y_deg_s: float
+    ) -> tuple[float, float]:
+        return (
+            self._clamp_symmetric(
+                velocity_x_deg_s, self._config.stm32.max_speed_x_deg_s
+            ),
+            self._clamp_symmetric(
+                velocity_y_deg_s, self._config.stm32.max_speed_y_deg_s
+            ),
+        )
+
+    def _disarm_operator_motion(self) -> None:
+        current = self._operator_motion
+        self._operator_motion = OperatorMotionSample(
+            enabled=current.enabled,
+            mode=current.mode,
+            velocity_x_deg_s=0.0,
+            velocity_y_deg_s=0.0,
+            timestamp_ns=current.timestamp_ns,
+        )
+        self._operator_armed = False
+        self._operator_manual_active = False
+
+    @staticmethod
+    def _validate_operator_motion(sample: OperatorMotionSample) -> None:
+        if not isinstance(sample, OperatorMotionSample):
+            raise TypeError("sample must be OperatorMotionSample")
+        if type(sample.enabled) is not bool:
+            raise TypeError("sample.enabled must be bool")
+        if not isinstance(sample.mode, OperatorControlMode):
+            raise TypeError("sample.mode must be OperatorControlMode")
+        for name, value in (
+            ("velocity_x_deg_s", sample.velocity_x_deg_s),
+            ("velocity_y_deg_s", sample.velocity_y_deg_s),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                raise TypeError(f"sample.{name} must be a number")
+            if not isfinite(float(value)):
+                raise ValueError(f"sample.{name} must be finite")
+        if isinstance(sample.timestamp_ns, bool) or not isinstance(
+            sample.timestamp_ns, int
+        ):
+            raise TypeError("sample.timestamp_ns must be an integer")
+        if sample.timestamp_ns < 0:
+            raise ValueError("sample.timestamp_ns must be non-negative")
+
+    @staticmethod
+    def _operator_sample_neutral(sample: OperatorMotionSample) -> bool:
+        return TurretController._velocity_is_zero(
+            sample.velocity_x_deg_s, sample.velocity_y_deg_s
+        )
+
+    @staticmethod
+    def _velocity_is_zero(velocity_x_deg_s: float, velocity_y_deg_s: float) -> bool:
+        return abs(velocity_x_deg_s) <= 1e-12 and abs(velocity_y_deg_s) <= 1e-12
+
+    @staticmethod
+    def _clamp_symmetric(value: float, limit: float) -> float:
+        return max(-limit, min(limit, float(value)))
 
     @staticmethod
     def _session_result_ok(result: SessionResult) -> bool:

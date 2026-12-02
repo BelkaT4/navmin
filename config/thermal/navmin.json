@@ -27,7 +27,8 @@
           "buffer-size": 1
         },
         "processing-enabled": true,
-        "vision-processor-class": "Vt11VisionProcessor"
+        "vision-processor-class": "Vt11VisionProcessor",
+        "vision-processor-profile": "thermal"
       },
       "stereo-right": {
         "enabled": false,

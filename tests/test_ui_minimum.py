@@ -32,6 +32,8 @@ from navmin.config.models import (
     AimPointsConfig,
     AxesConfig,
     AxisMechanicsConfig,
+    KeyboardKeyBindingConfig,
+    OperatorInputConfig,
     PidControllerConfig,
     Stm32Config,
     TrackingControlConfig,
@@ -51,6 +53,8 @@ from navmin.contracts import (
     FramePacket,
     MotorState,
     MoveRelativeCommand,
+    OperatorControlMode,
+    OperatorMotionSample,
     PlatformMotionSnapshot,
     PlatformMotionSource,
     TargetAcquired,
@@ -79,7 +83,7 @@ from navmin.motion_calibration import (
     MotionCalibrationWizard,
     MotionProfile,
 )
-from navmin.recording import RecordingRuntime, RecordingSessionInfo
+from navmin.recording import RecordingRuntime, RecordingSessionInfo, RecordingState
 from navmin.ui import (
     CameraUiBinding,
     MainWindow,
@@ -91,6 +95,7 @@ from navmin.ui import (
     prepare_vision_frame,
     rendered_image_rect,
 )
+from navmin.ui.input_runtime import OperatorInputSnapshot
 from navmin.ui.video_view import (
     map_bbox_to_widget,
     map_source_radius_to_widget,
@@ -161,6 +166,7 @@ class _FakeTurret:
         self._state = state
         self.relative_commands: list[MoveRelativeCommand] = []
         self.tracking_controls: list[TrackingControlSample] = []
+        self.operator_motions: list[OperatorMotionSample] = []
         self.continue_tracking_requests = 0
         self.invalidations = 0
         self.mode_requests: list[TurretControlMode] = []
@@ -178,6 +184,9 @@ class _FakeTurret:
 
     def submit_tracking_control(self, sample: TrackingControlSample) -> None:
         self.tracking_controls.append(sample)
+
+    def submit_operator_motion(self, sample: OperatorMotionSample) -> None:
+        self.operator_motions.append(sample)
 
     def continue_tracking_motion(self) -> None:
         self.continue_tracking_requests += 1
@@ -577,6 +586,199 @@ def _window(
     window.show()
     qt_application.processEvents()
     return window, mediator, turret, bindings, turret_states
+
+
+def test_operator_input_scales_modes_and_rate_limits_motion_updates(
+    qt_application: QApplication,
+) -> None:
+    defaults = load_config(
+        Path(__file__).resolve().parents[1] / "config" / "defaults" / "navmin.json"
+    )
+    input_config = OperatorInputConfig(
+        enabled=True,
+        deadzone=defaults.ui.input.deadzone,
+        full_max_speed_x_deg_s=40.0,
+        full_max_speed_y_deg_s=30.0,
+        trim_max_speed_x_deg_s=8.0,
+        trim_max_speed_y_deg_s=6.0,
+        bindings=defaults.ui.input.bindings,
+    )
+    window, _mediator_value, turret, _bindings_value, _turret_states_value = _window(
+        qt_application,
+        ui_config=replace(defaults.ui, input=input_config),
+    )
+
+    def submit(
+        timestamp_ns: int,
+        *,
+        horizontal: float = 0.0,
+        vertical: float = 0.0,
+        toggle: bool = False,
+    ) -> None:
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=timestamp_ns,
+                enabled=True,
+                left=max(0.0, -horizontal),
+                right=max(0.0, horizontal),
+                up=max(0.0, vertical),
+                down=max(0.0, -vertical),
+                toggle_control_mode_activated=toggle,
+            )
+        )
+
+    base_ns = 1_000_000_000
+    submit(base_ns)
+    assert turret.operator_motions[-1] == OperatorMotionSample(
+        True,
+        OperatorControlMode.TRIM,
+        0.0,
+        0.0,
+        base_ns,
+    )
+
+    submit(base_ns + 10_000_000, horizontal=1.0, vertical=-0.5)
+    assert turret.operator_motions[-1] == OperatorMotionSample(
+        True,
+        OperatorControlMode.TRIM,
+        8.0,
+        -3.0,
+        base_ns + 10_000_000,
+    )
+    count_after_start = len(turret.operator_motions)
+
+    submit(base_ns + 20_000_000, horizontal=0.5, vertical=-0.25)
+    assert len(turret.operator_motions) == count_after_start
+
+    submit(base_ns + 60_000_000, horizontal=0.5, vertical=-0.25)
+    assert turret.operator_motions[-1] == OperatorMotionSample(
+        True,
+        OperatorControlMode.TRIM,
+        4.0,
+        -1.5,
+        base_ns + 60_000_000,
+    )
+
+    submit(base_ns + 65_000_000, horizontal=0.5, vertical=-0.25, toggle=True)
+    assert window.operator_control_label.text() == "УПРАВЛЕНИЕ: ПОЛНОЕ"
+    assert turret.operator_motions[-1] == OperatorMotionSample(
+        True,
+        OperatorControlMode.FULL,
+        20.0,
+        -7.5,
+        base_ns + 65_000_000,
+    )
+
+    submit(base_ns + 70_000_000)
+    assert turret.operator_motions[-1] == OperatorMotionSample(
+        True,
+        OperatorControlMode.FULL,
+        0.0,
+        0.0,
+        base_ns + 70_000_000,
+    )
+
+    window.close()
+
+
+def test_input_settings_capture_persist_reset_and_conflict_status(
+    qt_application: QApplication,
+) -> None:
+    defaults = load_config(
+        Path(__file__).resolve().parents[1] / "config" / "defaults" / "navmin.json"
+    )
+    persisted: list[UiConfig] = []
+    window, *_ = _window(
+        qt_application,
+        ui_config=replace(
+            defaults.ui,
+            input=replace(defaults.ui.input, enabled=False),
+        ),
+        persist_ui_config=persisted.append,
+    )
+    operator = window.operator_window
+    try:
+        navigation = [
+            operator.navigation.item(index).text()
+            for index in range(operator.navigation.count())
+        ]
+        assert "Настройки ввода" in navigation
+        assert window.operator_control_label.text() == "УПРАВЛЕНИЕ: ДОВОДКА"
+        assert window.operator_control_label.isEnabled() is False
+
+        QTest.mouseClick(
+            operator.input_binding_buttons[("left", 2)],
+            Qt.MouseButton.LeftButton,
+        )
+        QTest.keyClick(operator, Qt.Key.Key_Z)
+        assert persisted[-1].input.bindings.left.binding_2 == (
+            KeyboardKeyBindingConfig("Z")
+        )
+        assert operator.input_binding_buttons[("left", 2)].text() == "Клавиша Z"
+
+        QTest.mouseClick(
+            operator.input_binding_buttons[("right", 2)],
+            Qt.MouseButton.LeftButton,
+        )
+        QTest.keyClick(operator, Qt.Key.Key_Z)
+        assert "Конфликт назначений" in operator.input_conflict_label.text()
+        assert "Влево [2]" in operator.input_conflict_label.text()
+        assert "Вправо [2]" in operator.input_conflict_label.text()
+
+        QTest.mouseClick(
+            operator.input_action_reset_buttons["left"],
+            Qt.MouseButton.LeftButton,
+        )
+        assert persisted[-1].input.bindings.left.binding_1 == (
+            KeyboardKeyBindingConfig("A")
+        )
+        assert persisted[-1].input.bindings.left.binding_2 is None
+
+        operator.input_enabled_checkbox.setChecked(True)
+        assert persisted[-1].input.enabled is True
+        assert window.operator_input_runtime.config.enabled is True
+        assert window.operator_control_label.isEnabled() is True
+
+        operator.input_deadzone.setValue(0.15)
+        operator.input_speed_fields["full_max_speed_x_deg_s"].setValue(60.0)
+        operator.input_speed_fields["trim_max_speed_x_deg_s"].setValue(12.0)
+        QTest.mouseClick(operator.input_apply_button, Qt.MouseButton.LeftButton)
+        assert persisted[-1].input.deadzone == pytest.approx(0.15)
+        assert persisted[-1].input.full_max_speed_x_deg_s == pytest.approx(60.0)
+        assert persisted[-1].input.trim_max_speed_x_deg_s == pytest.approx(12.0)
+    finally:
+        window.close()
+
+
+def test_crosshair_input_action_reuses_main_click_path(
+    qt_application: QApplication,
+) -> None:
+    defaults = load_config(
+        Path(__file__).resolve().parents[1] / "config" / "defaults" / "navmin.json"
+    )
+    window, *_ = _window(
+        qt_application,
+        ui_config=replace(
+            defaults.ui,
+            input=replace(defaults.ui.input, enabled=True),
+        ),
+    )
+    result = _result(CameraRole.OVERVIEW, 1)
+    window.main_view.set_prepared_frame(prepare_vision_frame(result))
+    window.main_view.set_aim_point((37.0, 19.0), configured=False)
+    calls: list[tuple[VisionResult, float, float]] = []
+    window._handle_main_click = lambda item, x, y: calls.append((item, x, y))
+    try:
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_000_000_000,
+                enabled=True,
+                crosshair_action_activated=True,
+            )
+        )
+        assert calls == [(result, 37.0, 19.0)]
+    finally:
+        window.close()
 
 
 @pytest.mark.parametrize(
@@ -3167,6 +3369,7 @@ def test_operator_uses_horizontal_left_navigation_and_runtime_detector_selection
         "Турель",
         "Отслеживание",
         "Калибровка",
+        "Настройки ввода",
         "Дополнительно",
     ]
     assert all(
@@ -3472,6 +3675,42 @@ def test_legacy_detector_profile_is_explicit_default(
     window.close()
 
 
+def test_vt11_detector_profiles_are_day_thermal_and_rev6_is_separate_checkbox(
+    qt_application: QApplication,
+) -> None:
+    selections: list[tuple[CameraRole, VisionProcessorSelection]] = []
+    window, _mediator_value, _turret, _bindings_value, _states = _window(
+        qt_application,
+        apply_vision_processor_selection=lambda camera, selection: selections.append(
+            (camera, selection)
+        ),
+    )
+    operator = window.operator_window
+    controls = operator.detector_controls[CameraRole.OVERVIEW]
+    detector = controls["detector"]
+    profile = controls["profile"]
+    apply_button = controls["apply"]
+
+    detector.setCurrentIndex(detector.findData(VT11_VISION_PROCESSOR_CLASS))
+    assert [profile.itemData(index) for index in range(profile.count())] == [
+        "day",
+        "thermal",
+    ]
+    profile.setCurrentIndex(profile.findData("day"))
+    assert operator.vt11_rev6_checkbox.isChecked()
+    QTest.mouseClick(apply_button, Qt.MouseButton.LeftButton)
+
+    assert selections[-1] == (
+        CameraRole.OVERVIEW,
+        VisionProcessorSelection(
+            VT11_VISION_PROCESSOR_CLASS,
+            "day",
+            experimental_rev6=True,
+        ),
+    )
+    window.close()
+
+
 def test_vt11_candidate_selection_controls_persist_for_day_and_thermal(
     qt_application: QApplication,
 ) -> None:
@@ -3505,6 +3744,47 @@ def test_vt11_candidate_selection_controls_persist_for_day_and_thermal(
     window.close()
 
 
+def test_vt11_rev6_checkbox_defaults_on_and_persists_as_day_feature(
+    qt_application: QApplication,
+) -> None:
+    applied: list[Vt11UiConfig] = []
+    persisted: list[UiConfig] = []
+    selections = {
+        CameraRole.OVERVIEW: VisionProcessorSelection(
+            VT11_VISION_PROCESSOR_CLASS,
+            "day",
+            experimental_rev6=True,
+        ),
+        CameraRole.STEREO_LEFT: VisionProcessorSelection(
+            VT11_VISION_PROCESSOR_CLASS,
+            "thermal",
+        ),
+    }
+    window, _mediator_value, _turret, _bindings_value, _states = _window(
+        qt_application,
+        vision_processor_selections=selections,
+        apply_vt11_ui_config=applied.append,
+        persist_ui_config=persisted.append,
+    )
+    operator = window.operator_window
+
+    assert operator.vt11_rev6_checkbox.isEnabled()
+    assert operator.vt11_rev6_checkbox.isChecked()
+    operator.vt11_rev6_checkbox.setChecked(False)
+
+    assert applied[-1].experimental_rev6 is False
+    assert persisted[-1].vt11.experimental_rev6 is False
+    assert (
+        operator._vision_processor_selections[CameraRole.OVERVIEW].experimental_rev6
+        is False
+    )
+    assert (
+        operator._vision_processor_selections[CameraRole.STEREO_LEFT].experimental_rev6
+        is False
+    )
+    window.close()
+
+
 def test_vt11_low_light_control_is_day_only_and_applies_without_ui_reset(
     qt_application: QApplication,
 ) -> None:
@@ -3526,7 +3806,10 @@ def test_vt11_low_light_control_is_day_only_and_applies_without_ui_reset(
     )
     operator = window.operator_window
 
+    assert not operator.vt11_rev6_checkbox.isEnabled()
+    assert not operator.vt11_rev6_checkbox.isChecked()
     assert not operator.vt11_low_light_blur_checkbox.isEnabled()
+    assert "THERMAL" in operator.vt11_rev6_note_label.text()
     assert "THERMAL" in operator.vt11_low_light_note_label.text()
 
     controls = operator.detector_controls[CameraRole.OVERVIEW]
@@ -3537,6 +3820,8 @@ def test_vt11_low_light_control_is_day_only_and_applies_without_ui_reset(
     profile.setCurrentIndex(profile.findData("day"))
     QTest.mouseClick(apply_button, Qt.MouseButton.LeftButton)
 
+    assert operator.vt11_rev6_checkbox.isEnabled()
+    assert operator.vt11_rev6_checkbox.isChecked()
     assert operator.vt11_low_light_blur_checkbox.isEnabled()
     operator.vt11_low_light_blur_checkbox.setChecked(True)
 
@@ -3844,6 +4129,129 @@ def test_recording_button_writes_exact_frame_jsonl_and_selection(
     assert window.recording_button.text() == "REC"
     assert window.recording_time_label.text() == "00:00:00"
     window.close()
+
+
+def test_operator_input_events_preserve_recording_session_and_frame_correlation(
+    qt_application: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[dict[str, object]] = []
+
+    def capture_event(_logger, event_name: str, **fields: object) -> None:
+        if event_name == "OPERATOR_INPUT_EVENT":
+            events.append(fields)
+
+    monkeypatch.setattr("navmin.ui.main_window.emit_event", capture_event)
+    defaults = load_config(
+        Path(__file__).resolve().parents[1] / "config" / "defaults" / "navmin.json"
+    )
+    clock = _Clock()
+    runtime = RecordingRuntime(
+        tmp_path,
+        monotonic_clock_ns=clock,
+        video_writer_factory=_FakeRecordingWriter,
+    )
+
+    def start_recording(
+        camera: CameraRole, width: int, height: int
+    ) -> RecordingSessionInfo:
+        return runtime.start(
+            camera=camera,
+            width=width,
+            height=height,
+            nominal_fps=20.0,
+            vision_backend="Vt11VisionProcessor",
+        )
+
+    window, mediator, _turret, _bindings_value, _turret_states = _window(
+        qt_application,
+        mode=TurretControlMode.TRACKING,
+        clock=clock,
+        ui_config=replace(
+            defaults.ui,
+            input=replace(defaults.ui.input, enabled=True),
+        ),
+        recording_runtime=runtime,
+        start_recording=start_recording,
+    )
+    try:
+        assert mediator.accept_camera_session(_session(CameraRole.OVERVIEW, 1))
+        first = _result(CameraRole.OVERVIEW, 1, frame_id=1)
+        assert mediator.accept_vision_result(first)
+        window._vision_result_accepted(first)
+        window.main_view.set_aim_point((50.0, 25.0), configured=False)
+        window.recording_button.click()
+        session = runtime.session
+        assert session is not None
+        session_id = session.paths.session_id
+
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_100_000_000,
+                enabled=True,
+                toggle_control_mode_activated=True,
+                connected_joysticks=(("guid-1", "Test stick"),),
+            )
+        )
+        assert runtime.session is session
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_120_000_000,
+                enabled=True,
+                connected_joysticks=(),
+            )
+        )
+        assert runtime.session is session
+
+        window._start_input_binding_capture("left", 2)
+        assert runtime.session is session
+        window.operator_input_runtime.cancel_capture()
+        assert runtime.session is session
+
+        window._set_operator_input_config(
+            replace(window._ui_config.input, deadzone=0.15)
+        )
+        assert runtime.session is session
+
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_140_000_000,
+                enabled=True,
+                crosshair_action_activated=True,
+            )
+        )
+        assert runtime.session is session
+
+        mediator._selected_target = TargetRef(CameraRole.OVERVIEW, 1, 7)
+        missing = _result(CameraRole.OVERVIEW, 1, frame_id=2, objects=())
+        assert mediator.accept_vision_result(missing)
+        window._vision_result_accepted(missing)
+        assert runtime.session is session
+        reacquired = _result(CameraRole.OVERVIEW, 1, frame_id=3)
+        assert mediator.accept_vision_result(reacquired)
+        window._vision_result_accepted(reacquired)
+        assert runtime.session is session
+
+        event_types = [event["event_type"] for event in events]
+        assert "joystick_connected" in event_types
+        assert "joystick_disconnected" in event_types
+        assert "control_mode_changed" in event_types
+        assert "binding_capture_started" in event_types
+        assert "binding_capture_cancelled" in event_types
+        assert "config_changed" in event_types
+        assert "crosshair_action" in event_types
+        assert all(event["recording_session_id"] == session_id for event in events)
+        correlated = next(
+            event for event in events if event["event_type"] == "control_mode_changed"
+        )
+        assert correlated["camera"] == CameraRole.OVERVIEW.value
+        assert correlated["generation"] == 1
+        assert correlated["frame_id"] == 1
+    finally:
+        if runtime.state is RecordingState.RECORDING:
+            window.recording_button.click()
+        window.close()
 
 
 def test_recording_control_prediction_uses_control_camera_model(

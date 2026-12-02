@@ -185,6 +185,7 @@ class Vt11VisionProcessor:
                 "max_retrospective_replay_frames": (
                     settings.max_retrospective_replay_frames
                 ),
+                "experimental_rev6": settings.experimental_rev6,
             }
         )
         if not isinstance(frozen_effective, Mapping):
@@ -346,6 +347,7 @@ class Vt11VisionProcessor:
             target_identity_weights=self._target_identity_weights,
             candidate_id=candidate_id,
             train_click_xy=train_click_xy,
+            source_timestamp_s=self._source_timestamp_s(selection_frame),
         )
         self._candidate_selection = None
         self._acquisition = _AcquisitionContext(
@@ -538,7 +540,11 @@ class Vt11VisionProcessor:
                         frame.receive_timestamp_ns,
                     ),
                 )
-            session.step(frame.frame_id, frame.image)
+            session.step(
+                frame.frame_id,
+                frame.image,
+                source_timestamp_s=self._source_timestamp_s(frame),
+            )
             if session.terminal_status is not None:
                 if context.request.candidate_selection_enabled:
                     return self._retry_candidate_selection(result)
@@ -599,7 +605,11 @@ class Vt11VisionProcessor:
                         frame.receive_timestamp_ns,
                     ),
                 )
-            result = attempt.step(frame.frame_id, frame.image)
+            result = attempt.step(
+                frame.frame_id,
+                frame.image,
+                source_timestamp_s=self._source_timestamp_s(frame),
+            )
             if result is not None:
                 return self._finish_acquisition(result, frames[index + 1 :])
         return ()
@@ -628,6 +638,13 @@ class Vt11VisionProcessor:
             return 0.0
         interval_s = float(median(seconds_per_frame))
         return 0.0 if interval_s <= 0.0 else 1.0 / interval_s
+
+    @staticmethod
+    def _source_timestamp_s(frame: FramePacket) -> float | None:
+        source_timestamp = frame.source_timestamp
+        if source_timestamp is None:
+            return None
+        return float(source_timestamp.timestamp_ns) / 1_000_000_000.0
 
     @staticmethod
     def _public_bbox(candidate: Candidate) -> BBox:
@@ -774,7 +791,11 @@ class Vt11VisionProcessor:
         session = self._target_session
         if session is None:
             raise RuntimeError("TARGET state has no VT11 target session")
-        step = session.step(frame.frame_id, frame.image)
+        step = session.step(
+            frame.frame_id,
+            frame.image,
+            source_timestamp_s=self._source_timestamp_s(frame),
+        )
         tracked_objects: tuple[TrackedObject, ...] = ()
         tracking_diagnostics: VisionTrackingDiagnostics
 
@@ -902,6 +923,7 @@ class Vt11VisionProcessor:
                 runtime_settings=self._runtime_settings,
                 live_features=self._live_features,
                 target_identity_weights=self._target_identity_weights,
+                source_timestamp_s=self._source_timestamp_s(selection_frame),
             )
             self._acquisition = _AcquisitionContext(
                 request=command,

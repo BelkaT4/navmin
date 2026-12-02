@@ -107,3 +107,29 @@ def test_annotated_video_export(tmp_path):
     cap = cv2.VideoCapture(str(p))
     assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == 3
     cap.release()
+
+
+def test_session_csv_explicit_source_timestamp_reader_overrides_fps(tmp_path):
+    from types import SimpleNamespace
+    from navmin.vision.processors.vt11.evaluation.logger import export_session_csv
+
+    item0 = SimpleNamespace(
+        frame_index=0, selected=None, predicted_xy=(0.0, 0.0),
+        prediction_error_px=None, search_radius_px=1, selected_score=0.0,
+        identity_similarity=0.0, motion_score=0.0, size_score=0.0,
+        confidence_gap=0.0, confidence=0.0, candidate_count=0,
+        diagnostic_reason="TEST", status="TRACK",
+    )
+    item1 = SimpleNamespace(**{**item0.__dict__, "frame_index": 1})
+    session = SimpleNamespace(all_track_frames=(item0, item1), reacquisitions=())
+    path = export_session_csv(
+        session,
+        tmp_path / "source-time.csv",
+        fps=10,
+        frame_timestamp_reader=lambda index: 0.07 if index == 0 else None,
+    )
+    import csv
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows[0]["timestamp_s"] == "0.070000000"
+    assert rows[1]["timestamp_s"] == ""

@@ -98,3 +98,80 @@ def test_stable_port_repoints_atomically_and_cleanup_is_idempotent() -> None:
 )
 def test_preflight_requires_linux_openpty_and_pyserial(result, expected) -> None:
     assert result.ok is expected
+
+
+def test_gate_h_preserves_motor_on_without_automatic_power_commands(monkeypatch) -> None:
+    import runpy
+    from types import SimpleNamespace
+
+    tool = Path(__file__).resolve().parents[1] / "tools" / "run_pty_stm32_diagnostic.py"
+    namespace = runpy.run_path(str(tool), run_name="navmin_pty_gate_h_test")
+    gate_h = namespace["_gate_h"]
+    motor_state = namespace["MotorState"]
+
+    old_transport = SimpleNamespace(is_open=True)
+    new_transport = SimpleNamespace(is_open=True)
+    factory = SimpleNamespace(
+        transports=[old_transport],
+        calls=[("/tmp/navmin-pty", 9600, False)],
+    )
+
+    class FakeEmulator:
+        stable_port_path = "/tmp/navmin-pty"
+        slave_path = "/dev/pts/10"
+
+        def __init__(self) -> None:
+            self.replacement_count = 0
+            self.physical_request_count = 20
+
+        def stats(self):
+            return SimpleNamespace(
+                replacement_count=self.replacement_count,
+                physical_request_count=self.physical_request_count,
+            )
+
+        def queue_fault(self, fault) -> None:
+            if fault.kind is namespace["PtyFaultKind"].HARD_DISCONNECT:
+                self.replacement_count += 1
+                self.slave_path = "/dev/pts/11"
+
+        def requests_after(self, _count: int):
+            commands = (
+                CommandCode.EMERGENCY_STOP,
+                CommandCode.GET_STATUS,
+                CommandCode.SET_CONFIG,
+            )
+            return tuple(
+                SimpleNamespace(request=SimpleNamespace(command=command))
+                for command in commands
+            )
+
+    emulator = FakeEmulator()
+
+    class FakeWorker:
+        def __init__(self) -> None:
+            self._transport = old_transport
+            self.state_updates = SimpleNamespace(
+                snapshot=lambda: SimpleNamespace(revision=7)
+            )
+
+        def stop_motion(self) -> bool:
+            old_transport.is_open = False
+            factory.transports.append(new_transport)
+            factory.calls.append((emulator.stable_port_path, 9600, False))
+            return True
+
+    worker = FakeWorker()
+    monkeypatch.setitem(gate_h.__globals__, "_wait_until", lambda *args, **kwargs: None)
+    monkeypatch.setitem(
+        gate_h.__globals__,
+        "_wait_disconnect_and_ready",
+        lambda *args, **kwargs: SimpleNamespace(motor_state=motor_state.ON),
+    )
+
+    outcome = gate_h(emulator, worker, factory, timeout_s=0.1)
+
+    assert outcome.status == "GREEN"
+    assert new_transport.is_open
+    assert any("motor after recovery: ON" in line for line in outcome.evidence)
+    assert any("neither MOTOR_ON nor MOTOR_OFF" in line for line in outcome.evidence)

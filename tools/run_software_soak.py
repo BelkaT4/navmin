@@ -660,6 +660,8 @@ class SoftwareSoak:
 
     def _turret_disconnect_recovery(self) -> None:
         self._phase = "turret disconnect/recovery"
+        motor_on_before = self._command_count(CommandCode.MOTOR_ON)
+        motor_off_before = self._command_count(CommandCode.MOTOR_OFF)
         self.factory.fail_open_count = 1
         active_transport = self.factory.current_transport
         if active_transport is None:
@@ -674,10 +676,14 @@ class SoftwareSoak:
             raise SoakFailure("selection survived Turret disconnect")
         self._wait_until(
             lambda: self.runtime.mediator.turret_state.connection_state is TurretConnectionState.READY
-            and self.runtime.mediator.turret_state.motor_state is MotorState.OFF,
+            and self.runtime.mediator.turret_state.motor_state is MotorState.ON,
             3.5,
-            "Turret did not recover to READY/OFF",
+            "Turret did not recover to READY/ON with motor state preserved",
         )
+        if self._command_count(CommandCode.MOTOR_ON) != motor_on_before:
+            raise SoakFailure("Turret recovery issued an unexpected MOTOR_ON")
+        if self._command_count(CommandCode.MOTOR_OFF) != motor_off_before:
+            raise SoakFailure("Turret recovery issued an unexpected MOTOR_OFF")
         self.metrics.event_counts["disconnect_recovery"] += 1
 
     def _emergency_during_tracking(self) -> None:
