@@ -27,6 +27,7 @@ from navmin.contracts import (
     TurretState,
 )
 from navmin.diagnostic_logging import emit_event
+from navmin.imu import ImuRuntimeState
 from navmin.lifecycle import StopToken, stop_and_join
 
 from .controller import ControllerError, TurretController
@@ -850,6 +851,20 @@ class TurretWorker:
 
         controller = self._controller_required()
         motion = motion_snapshot.value
+        if isinstance(motion, TrackingControlSample):
+            imu_state = None if self._imu_states is None else self._imu_states.get()
+            controller.update_imu_motion(
+                valid=bool(
+                    imu_state is not None
+                    and imu_state.fresh
+                    and imu_state.orientation_valid
+                ),
+                redirected_timestamp_s=(
+                    None
+                    if imu_state is None
+                    else imu_state.motion_redirected_timestamp_s
+                ),
+            )
 
         # A relative click is a discrete command. Apply it first so an active
         # manual velocity from the same scheduling turn can safely override it.

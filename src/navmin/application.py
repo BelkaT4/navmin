@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 
+from navmin.backlash_calibration import BacklashCalibrationRuntime
 from navmin.calibration import (
     OverviewCalibration,
     StereoCalibration,
@@ -928,6 +929,7 @@ def build_application_runtime(
     imu_calibration: ImuCalibration | None = None,
     factories: ApplicationFactories | None = None,
     motion_calibration_path: Path = Path("config/calibration/motion.json"),
+    backlash_calibration_path: Path = Path("config/calibration/backlash.json"),
     camera_motion_control_roles: frozenset[CameraRole] | None = None,
 ) -> ApplicationRuntime:
     """Compose the production NavMin runtime from already-loaded typed inputs."""
@@ -1024,6 +1026,10 @@ def build_application_runtime(
             CameraRole.STEREO_RIGHT: calibration_identity(stereo_calibration),
         },
     )
+    backlash_calibration_runtime = BacklashCalibrationRuntime.load(
+        path=backlash_calibration_path,
+        axes=config.turret.axes,
+    )
     target_controls = {
         CameraRole.OVERVIEW: overview_worker.pipeline.target_control,
         CameraRole.STEREO_LEFT: stereo_left_worker.pipeline.target_control,
@@ -1055,6 +1061,7 @@ def build_application_runtime(
         distance_stale_timeout_ms=config.vision.distance.distance_stale_timeout_ms,
         vision_processing_enabled=vision_processing_enabled,
         motion_calibration=motion_calibration_runtime,
+        backlash_calibration=backlash_calibration_runtime,
         tracking_stereo_left_nominal_hfov_deg=(
             stereo_left_horizontal_fov_deg(stereo_calibration)
         ),

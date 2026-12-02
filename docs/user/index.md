@@ -12,5 +12,6 @@ NavMin управляет моторизованным поворотно-нак
 - [Offline Hardware Runbook](./offline-hardware-runbook.md) — VIRTUAL, STM32, CAMERAS и REAL profiles, offline rehearsal, on-site configuration и hardware safety gates.
 - [Калибровки](./calibration.md) — раздел пока в разработке; operational calibration boundaries для hardware day временно описаны в Offline Hardware Runbook.
 - [Калибровка люфта редукторов](./backlash-calibration.md) — отдельная gyro-based процедура для механики турели.
+- [Пищалка фокуса камеры](./focus-buzzer.md) — включение отдельной обратной связи резкости для каждой стереокамеры.
 - [Устранение неисправностей](./troubleshooting.md) — раздел пока в разработке; текущие preflight/evidence procedures см. в Quick Start и Offline Hardware Runbook.
 - [Дополнительные функции](./features.md) — раздел пока в разработке.

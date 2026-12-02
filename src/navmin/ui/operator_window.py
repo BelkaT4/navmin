@@ -121,6 +121,8 @@ class OperatorWindow(QWidget):
         ),
         on_show_motion_calibration: Callable[[], None] | None = None,
         on_show_video_latency_calibration: Callable[[], None] | None = None,
+        on_show_backlash_calibration: Callable[[], None] | None = None,
+        on_toggle_optical_focus: Callable[[CameraRole], None] | None = None,
     ) -> None:
         super().__init__(owner, Qt.WindowType.Tool)
         self._on_toggle_fullscreen = on_toggle_fullscreen
@@ -161,6 +163,9 @@ class OperatorWindow(QWidget):
         self._on_apply_vision_processor_selection = on_apply_vision_processor_selection
         self._available_cameras = set(available_cameras)
         self._on_show_motion_calibration = on_show_motion_calibration
+        self._on_show_backlash_calibration = on_show_backlash_calibration
+        self._on_toggle_optical_focus = on_toggle_optical_focus
+        self.optical_focus_buttons: dict[CameraRole, QPushButton] = {}
         self._on_show_video_latency_calibration = on_show_video_latency_calibration
         self._syncing_tracking_visualization = False
 
@@ -959,6 +964,29 @@ class OperatorWindow(QWidget):
         layout.addWidget(self.control_hfov_group)
 
         layout.addWidget(self.motion_calibration_button)
+        for camera, label in (
+            (CameraRole.STEREO_LEFT, "ЛЕВОЙ"),
+            (CameraRole.STEREO_RIGHT, "ПРАВОЙ"),
+        ):
+            button = QPushButton(f"КАЛИБРОВКА ФОКУСА {label} КАМЕРЫ")
+            button.setEnabled(self._on_toggle_optical_focus is not None)
+            if self._on_toggle_optical_focus is not None:
+                button.clicked.connect(
+                    lambda _checked=False, selected_camera=camera: (
+                        self._on_toggle_optical_focus(selected_camera)
+                    )
+                )
+            self.optical_focus_buttons[camera] = button
+            layout.addWidget(button)
+        self.backlash_calibration_button = QPushButton("КАЛИБРОВКА ЛЮФТА")
+        self.backlash_calibration_button.setEnabled(
+            self._on_show_backlash_calibration is not None
+        )
+        if self._on_show_backlash_calibration is not None:
+            self.backlash_calibration_button.clicked.connect(
+                self._on_show_backlash_calibration
+            )
+        layout.addWidget(self.backlash_calibration_button)
         layout.addWidget(self.video_latency_calibration_button)
         if self._on_show_video_latency_calibration is None:
             note = QLabel(
@@ -971,6 +999,17 @@ class OperatorWindow(QWidget):
         layout.addWidget(self.position_button)
         layout.addStretch(1)
         return page
+
+    def set_optical_focus_active(self, camera: CameraRole, active: bool) -> None:
+        button = self.optical_focus_buttons.get(camera)
+        if button is None:
+            return
+        label = "ЛЕВОЙ" if camera is CameraRole.STEREO_LEFT else "ПРАВОЙ"
+        button.setText(
+            f"ОСТАНОВИТЬ ФОКУС {label} КАМЕРЫ"
+            if active
+            else f"КАЛИБРОВКА ФОКУСА {label} КАМЕРЫ"
+        )
 
     def _input_page(self) -> QWidget:
         page = QWidget()

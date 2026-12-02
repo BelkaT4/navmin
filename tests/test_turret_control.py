@@ -530,6 +530,19 @@ def test_axis_pid_first_sample_is_p_only_and_next_sample_uses_real_dt() -> None:
     assert pid.i_term == pytest.approx(1.0)
 
 
+def test_axis_pid_can_hold_integrator_during_backlash_reversal() -> None:
+    pid = AxisPid(PidGains(0.0, 1.0, 0.0), output_limit=10.0)
+
+    assert pid.step(2.0, now_s=0.0) == 0.0
+    assert pid.step(2.0, now_s=1.0, integrate=False) == 0.0
+    assert pid.i_term == 0.0
+    assert pid.last_step is not None
+    assert not pid.last_step.integrator_updated
+
+    assert pid.step(2.0, now_s=2.0) == pytest.approx(2.0)
+    assert pid.i_term == pytest.approx(2.0)
+
+
 def test_axis_pid_conditional_anti_windup_and_integral_limit() -> None:
     pid = AxisPid(
         PidGains(2.0, 1.0, 0.0),

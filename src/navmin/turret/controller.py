@@ -89,6 +89,12 @@ class TurretController:
         self._last_tracking_time_s: float | None = None
         self._last_applied_tracking_velocity: AxisVelocitySetpoint | None = None
         self._pending_tracking_velocity: AxisVelocitySetpoint | None = None
+        self._last_velocity_x = 0.0
+        self._last_velocity_y = 0.0
+        self._backlash_wait_x: tuple[int, float, float | None] | None = None
+        self._backlash_wait_y: tuple[int, float, float | None] | None = None
+        self._imu_motion_valid = False
+        self._imu_redirect_timestamp_s: float | None = None
         self._operator_motion = OperatorMotionSample(
             enabled=False,
             mode=OperatorControlMode.TRIM,
@@ -763,6 +769,8 @@ class TurretController:
             and self._session_result_ok(result)
         ):
             self._last_applied_tracking_velocity = pending_tracking
+            self._last_velocity_x = motion.velocity_x_deg_s
+            self._last_velocity_y = motion.velocity_y_deg_s
         return result
 
     def set_control_mode(self, mode: TurretControlMode) -> SessionResult | None:

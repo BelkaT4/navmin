@@ -191,9 +191,13 @@ class AxisPid:
             candidate_i = self._i_term
         else:
             d_term = self._gains.kd * (error_value - self._previous_error) / dt
-            candidate_i = _clamp(
-                self._i_term + self._gains.ki * integral_error * dt,
-                min(self._integral_limit, self._output_limit),
+            candidate_i = (
+                _clamp(
+                    self._i_term + self._gains.ki * integral_error * dt,
+                    min(self._integral_limit, self._output_limit),
+                )
+                if integrate
+                else self._i_term
             )
 
         candidate_output = p_term + candidate_i + d_term + ff_term
@@ -204,7 +208,7 @@ class AxisPid:
             candidate_output < -self._output_limit and integral_error < 0
         )
         anti_windup_active = drives_positive_saturation or drives_negative_saturation
-        integrator_updated = not anti_windup_active
+        integrator_updated = integrate and not anti_windup_active
         if integrator_updated:
             self._i_term = candidate_i
 

@@ -1,0 +1,16 @@
+[Unit]
+Description=NavMin stereo optical focus buzzer on second Raspberry Pi
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi2
+SupplementaryGroups=gpio
+WorkingDirectory=/home/pi2
+ExecStart=/usr/bin/python3 /opt/navmin/stereo_optical_focus.py buzzer --peer 192.168.137.1
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

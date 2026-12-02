@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import socket
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -268,6 +269,10 @@ class MainWindow(QMainWindow):
         self._on_apply_aiming_tuning = apply_aiming_tuning
         self._aim_point_selection_active = False
         self._clock_ns = clock_ns
+        self._focus_feedback_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._optical_focus_camera: CameraRole | None = None
+        self._optical_focus_baseline: dict[CameraRole, float] = {}
+        self._optical_focus_score: dict[CameraRole, float] = {}
         self._wall_clock = wall_clock
         self._show_diagnostic_clock = show_diagnostic_clock
         self._frame_preparer = frame_preparer
@@ -505,6 +510,30 @@ class MainWindow(QMainWindow):
                 stale_timeout_ms=camera_stale_timeout_ms,
                 clock_ns=clock_ns,
             )
+        self.backlash_calibration_window: BacklashCalibrationWindow | None = None
+        if (
+            backlash_calibration_runtime is not None
+            and imu_states is not None
+            and imu_controls is not None
+        ):
+            self.backlash_calibration_window = BacklashCalibrationWindow(
+                owner=self,
+                mediator=mediator,
+                imu_states=imu_states,
+                imu_controls=imu_controls,
+                turret_states=turret_states,
+                runtime=backlash_calibration_runtime,
+                motion_calibration_active=lambda: (
+                    self.motion_calibration_window is not None
+                    and self.motion_calibration_window.calibration_active
+                ),
+                max_relative_move_x_deg=(
+                    backlash_calibration_runtime.max_relative_move["x"]
+                ),
+                max_relative_move_y_deg=(
+                    backlash_calibration_runtime.max_relative_move["y"]
+                ),
+            )
         self.video_latency_calibration_window: (
             VideoLatencyCalibrationWindow | None
         ) = None
@@ -569,6 +598,12 @@ class MainWindow(QMainWindow):
                 if self.video_latency_calibration_window is not None
                 else None
             ),
+            on_show_backlash_calibration=(
+                self.show_backlash_calibration_window
+                if self.backlash_calibration_window is not None
+                else None
+            ),
+            on_toggle_optical_focus=self.toggle_optical_focus,
         )
 
         self.operator_input_runtime = OperatorInputRuntime(
@@ -620,6 +655,10 @@ class MainWindow(QMainWindow):
         self._stop_recording()
         if self.motion_calibration_window is not None:
             self.motion_calibration_window.close()
+        if self.backlash_calibration_window is not None:
+            self.backlash_calibration_window.close()
+        self._stop_optical_focus()
+        self._focus_feedback_socket.close()
         if self.video_latency_calibration_window is not None:
             self.video_latency_calibration_window.close()
         self.imu_window.close()
@@ -661,6 +700,68 @@ class MainWindow(QMainWindow):
         window.show()
         window.raise_()
         window.activateWindow()
+
+    def show_backlash_calibration_window(self) -> None:
+        window = self.backlash_calibration_window
+        if window is None:
+            return
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def toggle_optical_focus(self, camera: CameraRole) -> None:
+        if camera not in (CameraRole.STEREO_LEFT, CameraRole.STEREO_RIGHT):
+            raise ValueError("optical focus calibration requires a stereo camera")
+        if self._optical_focus_camera is camera:
+            self._stop_optical_focus()
+            return
+        if self._optical_focus_camera is not None:
+            self._stop_optical_focus()
+        self._optical_focus_camera = camera
+        self._optical_focus_baseline[camera] = max(
+            self._optical_focus_score.get(camera, 0.0), 1.0
+        )
+        self.operator_window.set_optical_focus_active(camera, True)
+
+    def _stop_optical_focus(self) -> None:
+        camera = self._optical_focus_camera
+        if camera is None:
+            return
+        self._send_optical_focus_tone(camera, 0)
+        self._optical_focus_camera = None
+        self.operator_window.set_optical_focus_active(camera, False)
+
+    def _update_optical_focus(self, result: VisionResult) -> None:
+        camera = result.frame.camera
+        if camera not in (CameraRole.STEREO_LEFT, CameraRole.STEREO_RIGHT):
+            return
+        import cv2
+
+        image = result.frame.image
+        height, width = image.shape[:2]
+        region = image[height // 3 : 2 * height // 3, width // 3 : 2 * width // 3]
+        gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
+        score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        self._optical_focus_score[camera] = score
+        if self._optical_focus_camera is not camera:
+            return
+        baseline = self._optical_focus_baseline[camera]
+        ratio = min(1.0, max(0.0, score / (2.0 * baseline)))
+        self._send_optical_focus_tone(camera, round(650 + 1550 * ratio))
+
+    def _send_optical_focus_tone(self, camera: CameraRole, frequency_hz: int) -> None:
+        raspberry_pi = (
+            "192.168.137.3"
+            if camera is CameraRole.STEREO_RIGHT
+            else "192.168.137.4"
+        )
+        try:
+            self._focus_feedback_socket.sendto(
+                str(frequency_hz).encode("ascii"),
+                (raspberry_pi, 8893),
+            )
+        except OSError as exc:
+            LOGGER.warning("Optical focus buzzer UDP send failed: %s", exc)
 
     def request_exit(self) -> None:
         if self._confirm_exit():
@@ -1087,6 +1188,7 @@ class MainWindow(QMainWindow):
         self.refresh_presentation()
 
     def _vision_result_accepted(self, result: VisionResult) -> None:
+        self._update_optical_focus(result)
         if self.motion_calibration_window is not None:
             self.motion_calibration_window.accept_vision_result(result)
         prepared = self._frame_preparer(result)

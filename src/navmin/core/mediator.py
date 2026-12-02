@@ -197,6 +197,7 @@ class Mediator:
         distance_stale_timeout_ms: int = 300,
         clock_ns: Callable[[], int] = monotonic_ns,
         motion_calibration: MotionCalibrationCorrectionPort | None = None,
+        backlash_calibration: BacklashCalibrationPort | None = None,
         tracking_stereo_left_nominal_hfov_deg: float | None = None,
         tracking_stereo_right_nominal_hfov_deg: float | None = None,
         camera_motion_control_roles: Collection[CameraRole] | None = None,
@@ -298,6 +299,8 @@ class Mediator:
         self._distance_stale_timeout_ns = distance_stale_timeout_ms * 1_000_000
         self._clock_ns = clock_ns
         self._motion_calibration = motion_calibration
+        self._backlash_calibration = backlash_calibration
+        self._backlash_calibration_active = False
         self._tracking_nominal_hfov_deg = {
             CameraRole.STEREO_LEFT: (
                 None
@@ -1899,6 +1902,11 @@ class Mediator:
         )
         if result.frame.camera not in self._camera_motion_control_roles:
             return
+        backlash_delay = (
+            None
+            if self._backlash_calibration is None
+            else self._backlash_calibration.delay
+        )
         self._turret.submit_tracking_control(
             TrackingControlSample(
                 target=error.target,
@@ -1912,6 +1920,18 @@ class Mediator:
                 rate_valid_y=diagnostics.y.valid,
                 observation_timestamp_ns=error.timestamp_ns,
                 frame_id=result.frame.frame_id,
+                backlash_x_positive_to_negative_delay_s=(
+                    None if backlash_delay is None else backlash_delay("x", 1)
+                ),
+                backlash_x_negative_to_positive_delay_s=(
+                    None if backlash_delay is None else backlash_delay("x", -1)
+                ),
+                backlash_y_positive_to_negative_delay_s=(
+                    None if backlash_delay is None else backlash_delay("y", 1)
+                ),
+                backlash_y_negative_to_positive_delay_s=(
+                    None if backlash_delay is None else backlash_delay("y", -1)
+                ),
             )
         )
 
