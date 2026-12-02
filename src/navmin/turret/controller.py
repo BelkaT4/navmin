@@ -308,6 +308,11 @@ class TurretController:
                 if x_usable and prediction.enabled
                 else 0.0
             ),
+            integral_offset=(
+                sample.prediction_offset_x_deg
+                if x_usable and prediction.enabled
+                else 0.0
+            ),
             feed_forward=(
                 feed_forward.gain_x * sample.target_rate_x_deg_s
                 if x_usable and feed_forward.enabled
@@ -318,6 +323,11 @@ class TurretController:
             sample.real_error_y_deg,
             now_s=now,
             proportional_offset=(
+                sample.prediction_offset_y_deg
+                if y_usable and prediction.enabled
+                else 0.0
+            ),
+            integral_offset=(
                 sample.prediction_offset_y_deg
                 if y_usable and prediction.enabled
                 else 0.0
@@ -428,6 +438,7 @@ class TurretController:
                     + (x_step.proportional_offset if x_usable else 0.0)
                 ),
                 "p_term_deg_s": x_step.p_term,
+                "i_error_deg": x_step.integral_error,
                 "i_term_deg_s": x_step.i_term,
                 "d_term_deg_s": x_step.d_term,
                 "ff_term_deg_s": x_step.feed_forward,
@@ -448,6 +459,7 @@ class TurretController:
                     + (y_step.proportional_offset if y_usable else 0.0)
                 ),
                 "p_term_deg_s": y_step.p_term,
+                "i_error_deg": y_step.integral_error,
                 "i_term_deg_s": y_step.i_term,
                 "d_term_deg_s": y_step.d_term,
                 "ff_term_deg_s": y_step.feed_forward,

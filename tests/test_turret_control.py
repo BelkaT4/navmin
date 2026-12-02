@@ -570,6 +570,38 @@ def test_axis_pid_prediction_is_p_only_and_ff_is_outside_i_and_d() -> None:
     assert pid.i_term == pytest.approx(1.0)
 
 
+def test_axis_pid_prediction_can_drive_integral_without_entering_derivative() -> None:
+    pid = AxisPid(PidGains(0.0, 1.0, 3.0), output_limit=50.0)
+
+    assert pid.step(
+        1.0,
+        now_s=0.0,
+        proportional_offset=2.0,
+        integral_offset=2.0,
+    ) == 0.0
+    assert pid.step(
+        1.0,
+        now_s=1.0,
+        proportional_offset=2.0,
+        integral_offset=2.0,
+    ) == pytest.approx(3.0)
+    assert pid.i_term == pytest.approx(3.0)
+    assert pid.last_step is not None
+    assert pid.last_step.integral_error == pytest.approx(3.0)
+    assert pid.last_step.d_term == 0.0
+
+    assert pid.step(
+        1.0,
+        now_s=2.0,
+        proportional_offset=-1.0,
+        integral_offset=-1.0,
+    ) == pytest.approx(3.0)
+    assert pid.i_term == pytest.approx(3.0)
+    assert pid.last_step is not None
+    assert pid.last_step.integral_error == 0.0
+    assert pid.last_step.d_term == 0.0
+
+
 def test_axis_pid_full_candidate_saturation_blocks_real_error_windup() -> None:
     pid = AxisPid(PidGains(0.0, 1.0, 0.0), output_limit=5.0)
     pid.step(1.0, now_s=0.0, feed_forward=10.0)
@@ -578,6 +610,27 @@ def test_axis_pid_full_candidate_saturation_blocks_real_error_windup() -> None:
     assert pid.i_term == 0.0
     assert pid.step(-1.0, now_s=2.0, feed_forward=10.0) == 5.0
     assert pid.i_term == pytest.approx(-1.0)
+
+
+def test_axis_pid_anti_windup_uses_integral_error_direction() -> None:
+    pid = AxisPid(PidGains(2.0, 1.0, 0.0), output_limit=1.0)
+
+    assert pid.step(
+        -1.0,
+        now_s=0.0,
+        proportional_offset=2.0,
+        integral_offset=2.0,
+    ) == 1.0
+    assert pid.step(
+        -1.0,
+        now_s=1.0,
+        proportional_offset=2.0,
+        integral_offset=2.0,
+    ) == 1.0
+    assert pid.i_term == 0.0
+    assert pid.last_step is not None
+    assert pid.last_step.integral_error == pytest.approx(1.0)
+    assert pid.last_step.anti_windup_active
 
 
 def test_axis_pid_sums_opposite_sign_pid_and_ff_before_one_final_clamp() -> None:
@@ -917,6 +970,78 @@ def test_controller_applies_valid_prediction_and_velocity_feed_forward() -> None
     assert controller.pid_y.last_step.feed_forward == pytest.approx(-2.0)
 
 
+def test_controller_integral_targets_prediction_point_while_derivative_uses_real_error() -> None:
+    tracking = _tracking_control_config()
+    tracking = replace(
+        tracking,
+        prediction=replace(tracking.prediction, enabled=True),
+    )
+    config = _config(
+        kp_x=0.0,
+        ki_x=1.0,
+        kd_x=2.0,
+        kp_y=0.0,
+        ki_y=0.0,
+        kd_y=0.0,
+        watchdog_ms=2000,
+    )
+    controller, _, _, transport, clock = _stack(
+        config,
+        tracking_control_config=tracking,
+    )
+    _enter_tracking_off(controller, transport)
+    target = _target()
+
+    # The turret is already on the predicted point: real error is exactly the
+    # opposite of the prediction offset. P and I errors must therefore be zero.
+    controller.submit_tracking_control(
+        1,
+        _tracking_error(
+            target,
+            -2.0,
+            target_rate_x=4.0,
+            prediction_x=2.0,
+            valid_x=True,
+        ),
+    )
+    clock.now = 1.0
+    controller.submit_tracking_control(
+        2,
+        _tracking_error(
+            target,
+            -2.0,
+            target_rate_x=4.0,
+            prediction_x=2.0,
+            valid_x=True,
+        ),
+    )
+
+    assert controller.pid_x.i_term == 0.0
+    assert controller.pid_x.last_step is not None
+    assert controller.pid_x.last_step.p_term == 0.0
+    assert controller.pid_x.last_step.integral_error == 0.0
+    assert controller.pid_x.last_step.d_term == 0.0
+
+    # Moving only the prediction point must not produce derivative kick. The
+    # derivative term remains based on the observed (real) tracking error.
+    clock.now = 2.0
+    controller.submit_tracking_control(
+        3,
+        _tracking_error(
+            target,
+            -2.0,
+            target_rate_x=6.0,
+            prediction_x=3.0,
+            valid_x=True,
+        ),
+    )
+
+    assert controller.pid_x.i_term == pytest.approx(1.0)
+    assert controller.pid_x.last_step is not None
+    assert controller.pid_x.last_step.integral_error == pytest.approx(1.0)
+    assert controller.pid_x.last_step.d_term == 0.0
+
+
 def test_invalid_axis_suppresses_prediction_and_ff_but_keeps_pid() -> None:
     tracking = _tracking_control_config()
     tracking = replace(
@@ -947,6 +1072,8 @@ def test_invalid_axis_suppresses_prediction_and_ff_but_keeps_pid() -> None:
     assert controller.pending_motion == AxisVelocitySetpoint(2.0, 0.0, 1)
     assert controller.pid_x.last_step is not None
     assert controller.pid_x.last_step.proportional_offset == 0.0
+    assert controller.pid_x.last_step.integral_offset == 0.0
+    assert controller.pid_x.last_step.integral_error == pytest.approx(1.0)
     assert controller.pid_x.last_step.feed_forward == 0.0
 
 
