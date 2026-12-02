@@ -462,10 +462,12 @@ class ApplicationRuntime:
         self._runtime_vision_processor_selections[camera] = selection
         self._vision_processor_revision += 1
         LOGGER.info(
-            "Vision processor update queued camera=%s class=%s profile=%s",
+            "Vision processor update queued camera=%s class=%s profile=%s "
+            "experimental_rev6=%s",
             camera.value,
             selection.class_name,
             selection.profile_name,
+            selection.experimental_rev6,
         )
         emit_event(
             LOGGER,
@@ -481,11 +483,32 @@ class ApplicationRuntime:
         )
 
     def apply_vt11_ui_config(self, config: Vt11UiConfig) -> None:
-        """Apply the persisted VT11 observation-condition setting without reset."""
+        """Apply persisted VT11 observation settings at their proper lifecycle boundary."""
         if not isinstance(config, Vt11UiConfig):
             raise TypeError("config must be Vt11UiConfig")
         previous = self._runtime_vt11_ui_config
         self._runtime_vt11_ui_config = config
+
+        if config.experimental_rev6 != previous.experimental_rev6:
+            for camera, selection in tuple(
+                self._runtime_vision_processor_selections.items()
+            ):
+                if (
+                    selection.class_name == "Vt11VisionProcessor"
+                    and selection.profile_name == "day"
+                ):
+                    self.apply_vision_processor_selection(
+                        camera,
+                        replace(
+                            selection,
+                            experimental_rev6=config.experimental_rev6,
+                        ),
+                    )
+            LOGGER.info(
+                "VT11 REV6 update queued enabled=%s; active DAY sessions restart",
+                config.experimental_rev6,
+            )
+
         if config.low_light_blur_mode == previous.low_light_blur_mode:
             return
         self._vision_runtime_revision += 1
@@ -956,6 +979,7 @@ def build_application_runtime(
         runtime_settings=VisionRuntimeSettings(
             low_light_blur_mode=config.ui.vt11.low_light_blur_mode
         ),
+        experimental_rev6=config.ui.vt11.experimental_rev6,
     )
     stereo_left_worker = build_camera_worker(
         camera=CameraRole.STEREO_LEFT,
@@ -966,6 +990,7 @@ def build_application_runtime(
         runtime_settings=VisionRuntimeSettings(
             low_light_blur_mode=config.ui.vt11.low_light_blur_mode
         ),
+        experimental_rev6=config.ui.vt11.experimental_rev6,
     )
     stereo_right_worker = None
     if config.vision.cameras.stereo_right.enabled:
@@ -978,6 +1003,7 @@ def build_application_runtime(
             runtime_settings=VisionRuntimeSettings(
                 low_light_blur_mode=config.ui.vt11.low_light_blur_mode
             ),
+            experimental_rev6=config.ui.vt11.experimental_rev6,
         )
     turret_worker = TurretWorker(
         config.turret,
@@ -1064,20 +1090,24 @@ def build_application_runtime(
     recording_runtime = selected_factories.recording_runtime_factory(
         Path(config.recording.directory)
     )
+    def _selection_for(camera_config):
+        return VisionProcessorSelection(
+            camera_config.vision_processor_class,
+            camera_config.vision_processor_profile,
+            experimental_rev6=(
+                config.ui.vt11.experimental_rev6
+                and camera_config.vision_processor_class == "Vt11VisionProcessor"
+                and camera_config.vision_processor_profile == "day"
+            ),
+        )
+
     vision_processor_selections = {
-        CameraRole.OVERVIEW: VisionProcessorSelection(
-            config.vision.cameras.overview.vision_processor_class,
-            config.vision.cameras.overview.vision_processor_profile,
-        ),
-        CameraRole.STEREO_LEFT: VisionProcessorSelection(
-            config.vision.cameras.stereo_left.vision_processor_class,
-            config.vision.cameras.stereo_left.vision_processor_profile,
-        ),
+        CameraRole.OVERVIEW: _selection_for(config.vision.cameras.overview),
+        CameraRole.STEREO_LEFT: _selection_for(config.vision.cameras.stereo_left),
     }
     if stereo_right_worker is not None:
-        vision_processor_selections[CameraRole.STEREO_RIGHT] = VisionProcessorSelection(
-            config.vision.cameras.stereo_right.vision_processor_class,
-            config.vision.cameras.stereo_right.vision_processor_profile,
+        vision_processor_selections[CameraRole.STEREO_RIGHT] = _selection_for(
+            config.vision.cameras.stereo_right
         )
     return ApplicationRuntime(
         overview_worker=overview_worker,

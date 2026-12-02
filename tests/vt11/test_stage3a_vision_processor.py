@@ -247,6 +247,7 @@ def test_settings_snapshot_is_resolved_and_read_only(profile: str) -> None:
         "history_max_age_ms": 400,
         "timing_history_max_frames": 12,
         "max_retrospective_replay_frames": 6,
+        "experimental_rev6": False,
     }
     with pytest.raises(TypeError):
         snapshot.integration_settings["history_max_frames"] = 99

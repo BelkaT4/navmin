@@ -3675,6 +3675,42 @@ def test_legacy_detector_profile_is_explicit_default(
     window.close()
 
 
+def test_vt11_detector_profiles_are_day_thermal_and_rev6_is_separate_checkbox(
+    qt_application: QApplication,
+) -> None:
+    selections: list[tuple[CameraRole, VisionProcessorSelection]] = []
+    window, _mediator_value, _turret, _bindings_value, _states = _window(
+        qt_application,
+        apply_vision_processor_selection=lambda camera, selection: selections.append(
+            (camera, selection)
+        ),
+    )
+    operator = window.operator_window
+    controls = operator.detector_controls[CameraRole.OVERVIEW]
+    detector = controls["detector"]
+    profile = controls["profile"]
+    apply_button = controls["apply"]
+
+    detector.setCurrentIndex(detector.findData(VT11_VISION_PROCESSOR_CLASS))
+    assert [profile.itemData(index) for index in range(profile.count())] == [
+        "day",
+        "thermal",
+    ]
+    profile.setCurrentIndex(profile.findData("day"))
+    assert operator.vt11_rev6_checkbox.isChecked()
+    QTest.mouseClick(apply_button, Qt.MouseButton.LeftButton)
+
+    assert selections[-1] == (
+        CameraRole.OVERVIEW,
+        VisionProcessorSelection(
+            VT11_VISION_PROCESSOR_CLASS,
+            "day",
+            experimental_rev6=True,
+        ),
+    )
+    window.close()
+
+
 def test_vt11_candidate_selection_controls_persist_for_day_and_thermal(
     qt_application: QApplication,
 ) -> None:
@@ -3708,6 +3744,47 @@ def test_vt11_candidate_selection_controls_persist_for_day_and_thermal(
     window.close()
 
 
+def test_vt11_rev6_checkbox_defaults_on_and_persists_as_day_feature(
+    qt_application: QApplication,
+) -> None:
+    applied: list[Vt11UiConfig] = []
+    persisted: list[UiConfig] = []
+    selections = {
+        CameraRole.OVERVIEW: VisionProcessorSelection(
+            VT11_VISION_PROCESSOR_CLASS,
+            "day",
+            experimental_rev6=True,
+        ),
+        CameraRole.STEREO_LEFT: VisionProcessorSelection(
+            VT11_VISION_PROCESSOR_CLASS,
+            "thermal",
+        ),
+    }
+    window, _mediator_value, _turret, _bindings_value, _states = _window(
+        qt_application,
+        vision_processor_selections=selections,
+        apply_vt11_ui_config=applied.append,
+        persist_ui_config=persisted.append,
+    )
+    operator = window.operator_window
+
+    assert operator.vt11_rev6_checkbox.isEnabled()
+    assert operator.vt11_rev6_checkbox.isChecked()
+    operator.vt11_rev6_checkbox.setChecked(False)
+
+    assert applied[-1].experimental_rev6 is False
+    assert persisted[-1].vt11.experimental_rev6 is False
+    assert (
+        operator._vision_processor_selections[CameraRole.OVERVIEW].experimental_rev6
+        is False
+    )
+    assert (
+        operator._vision_processor_selections[CameraRole.STEREO_LEFT].experimental_rev6
+        is False
+    )
+    window.close()
+
+
 def test_vt11_low_light_control_is_day_only_and_applies_without_ui_reset(
     qt_application: QApplication,
 ) -> None:
@@ -3729,7 +3806,10 @@ def test_vt11_low_light_control_is_day_only_and_applies_without_ui_reset(
     )
     operator = window.operator_window
 
+    assert not operator.vt11_rev6_checkbox.isEnabled()
+    assert not operator.vt11_rev6_checkbox.isChecked()
     assert not operator.vt11_low_light_blur_checkbox.isEnabled()
+    assert "THERMAL" in operator.vt11_rev6_note_label.text()
     assert "THERMAL" in operator.vt11_low_light_note_label.text()
 
     controls = operator.detector_controls[CameraRole.OVERVIEW]
@@ -3740,6 +3820,8 @@ def test_vt11_low_light_control_is_day_only_and_applies_without_ui_reset(
     profile.setCurrentIndex(profile.findData("day"))
     QTest.mouseClick(apply_button, Qt.MouseButton.LeftButton)
 
+    assert operator.vt11_rev6_checkbox.isEnabled()
+    assert operator.vt11_rev6_checkbox.isChecked()
     assert operator.vt11_low_light_blur_checkbox.isEnabled()
     operator.vt11_low_light_blur_checkbox.setChecked(True)
 

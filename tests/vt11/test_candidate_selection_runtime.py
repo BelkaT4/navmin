@@ -4,10 +4,16 @@ import numpy as np
 
 from navmin.contracts import (
     CameraRole,
+    ClearTargetSelection,
     FramePacket,
+    FrameSourceTimestamp,
+    FrameTimestampSource,
+    TargetAcquired,
     TargetCandidateSelectionRequest,
     TargetSelectionRequest,
 )
+from navmin.vision.processor import create_vision_processor
+from navmin.vision.processors.vt11.runtime_config import Vt11RuntimeSettings
 from navmin.vision.processors.vt11.processor import (
     Vt11ProcessorState,
     Vt11VisionProcessor,
@@ -31,6 +37,10 @@ def _packet(
         capture_id=None,
         receive_timestamp_ns=frame_id * 10_000_000,
         image=image,
+        source_timestamp=FrameSourceTimestamp(
+            source=FrameTimestampSource.SENSOR_RTP_PTS,
+            timestamp_ns=frame_id * 40_000_000,
+        ),
     )
 
 
@@ -173,3 +183,90 @@ def test_failed_initial_train_returns_to_candidate_selection_without_terminal_fa
     assert observed_events == []
     assert processor.state is Vt11ProcessorState.CANDIDATES
     assert processor.process(_packet(8, target_visible=False)).acquisition_candidates is not None
+
+
+def test_rev6_opt_in_uses_normal_acquire_then_enters_experimental_target_session() -> None:
+    processor = Vt11VisionProcessor(
+        profile_name="day",
+        runtime_settings=Vt11RuntimeSettings(experimental_rev6=True),
+    )
+    processor.process(_packet(0), processing_enabled=False)
+    assert processor.apply_target_control(_request(auto=True)) == ()
+    assert processor.state is Vt11ProcessorState.ACQUIRING
+    assert processor._acquisition is not None
+    assert not processor._acquisition.attempt.resolved_config.detector.visible_window_reconstruction_enabled
+
+    acquired = []
+    for frame_id in range(1, 10):
+        output = processor.process(_packet(frame_id))
+        acquired.extend(event for event in output.target_events if isinstance(event, TargetAcquired))
+        if processor.state is Vt11ProcessorState.TARGET:
+            break
+
+    assert acquired
+    assert processor.state is Vt11ProcessorState.TARGET
+    assert processor._target_session is not None
+    assert processor._target_session.detector_config.visible_window_reconstruction_enabled
+    assert processor._target_session.window_reconstructor is not None
+
+    output = processor.process(_packet(frame_id + 1))
+    assert output.result.frame.frame_id == frame_id + 1
+    assert processor._target_session.window_reconstructor is not None
+
+
+def test_rev6_active_clear_releases_session_owned_window_state() -> None:
+    processor = Vt11VisionProcessor(
+        profile_name="day",
+        runtime_settings=Vt11RuntimeSettings(experimental_rev6=True),
+    )
+    processor.process(_packet(0), processing_enabled=False)
+    assert processor.apply_target_control(_request(auto=True)) == ()
+    for frame_id in range(1, 10):
+        processor.process(_packet(frame_id))
+        if processor.state is Vt11ProcessorState.TARGET:
+            break
+    assert processor.state is Vt11ProcessorState.TARGET
+    session = processor._target_session
+    assert session is not None
+    processor.process(_packet(frame_id + 1))
+    reconstructor = session.window_reconstructor
+    assert reconstructor is not None
+    confirmation = reconstructor.confirmation
+    assert confirmation is not None
+
+    assert processor.apply_target_control(
+        ClearTargetSelection(camera=CameraRole.OVERVIEW, generation=1)
+    ) == ()
+    assert processor.state is Vt11ProcessorState.DISCOVERY
+    assert processor._target_session is None
+    assert session.window_reconstructor is None
+    assert not confirmation.images
+    assert not confirmation.hits
+
+def test_day_rev6_feature_enters_rev6_session_only_after_train() -> None:
+    processor = create_vision_processor(
+        "Vt11VisionProcessor",
+        profile_name="day",
+        experimental_rev6=True,
+    )
+    assert isinstance(processor, Vt11VisionProcessor)
+    assert processor.settings_snapshot.profile == "day"
+    assert processor.settings_snapshot.integration_settings["experimental_rev6"] is True
+
+    processor.process(_packet(0), processing_enabled=False)
+    assert processor.apply_target_control(_request(auto=True)) == ()
+    assert processor.state is Vt11ProcessorState.ACQUIRING
+    assert processor._acquisition is not None
+    assert not processor._acquisition.attempt.resolved_config.detector.visible_window_reconstruction_enabled
+
+    for frame_id in range(1, 10):
+        processor.process(_packet(frame_id))
+        if processor.state is Vt11ProcessorState.TARGET:
+            break
+
+    assert processor.state is Vt11ProcessorState.TARGET
+    session = processor._target_session
+    assert session is not None
+    assert session.detector_config.visible_window_reconstruction_enabled
+    assert session.detector_config.visible_window_confirmation_enabled
+    assert session.window_reconstructor is not None

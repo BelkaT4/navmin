@@ -1125,6 +1125,7 @@ def _parse_ui(
                 "auto-select-candidate-on-first-click",
                 "candidate-click-tolerance-px",
             },
+            optional={"experimental-rev6"},
         )
         tolerance_px = _int(
             vt11_obj["candidate-click-tolerance-px"],
@@ -1137,6 +1138,14 @@ def _parse_ui(
                 "must be <= 50",
             )
         vt11 = Vt11UiConfig(
+            experimental_rev6=(
+                _bool(
+                    vt11_obj["experimental-rev6"],
+                    f"{vt11_path}.experimental-rev6",
+                )
+                if "experimental-rev6" in vt11_obj
+                else True
+            ),
             low_light_blur_mode=_bool(
                 vt11_obj["low-light-blur-mode"],
                 f"{vt11_path}.low-light-blur-mode",
@@ -1564,6 +1573,7 @@ def config_to_mapping(config: AppConfig) -> dict[str, Any]:
             "show-stereo-right-diagnostics": config.ui.show_stereo_right_diagnostics,
             "show-stereo-right-camera": config.ui.show_stereo_right_camera,
             "vt11": {
+                "experimental-rev6": config.ui.vt11.experimental_rev6,
                 "low-light-blur-mode": config.ui.vt11.low_light_blur_mode,
                 "auto-select-candidate-on-first-click": (
                     config.ui.vt11.auto_select_candidate_on_first_click

@@ -18,6 +18,7 @@ class LiveFrameEvent:
     frame_index: int
     frame_bgr: np.ndarray
     result: Any
+    source_timestamp_s: float | None = None
 
 
 LiveProgressCallback = Callable[[LiveFrameEvent], None]

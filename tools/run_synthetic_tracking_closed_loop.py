@@ -19,6 +19,11 @@ def main() -> int:
     parser.add_argument("--frames", type=int, default=None)
     parser.add_argument("--selection-frame", type=int, default=8)
     parser.add_argument("--sample-stride", type=int, default=1)
+    parser.add_argument(
+        "--rev6",
+        action="store_true",
+        help="Enable REV6 extensions for the VT11 DAY tracker.",
+    )
     parser.add_argument("--json", type=Path, default=None)
     args = parser.parse_args()
 
@@ -28,10 +33,12 @@ def main() -> int:
         frame_count=args.frames,
         selection_frame=args.selection_frame,
         sample_stride=args.sample_stride,
+        experimental_rev6=args.rev6,
     )
     print(
         "SYNTHETIC CLOSED LOOP "
-        f"status={result.status} frames={result.frames} "
+        f"status={result.status} rev6={result.experimental_rev6} "
+        f"frames={result.frames} "
         f"acquired={result.target_acquired_frame} ended={result.target_end_frame} "
         f"missing={result.missing_tracking_frames} "
         f"rate_valid_x={result.rate_valid_x_frames}"

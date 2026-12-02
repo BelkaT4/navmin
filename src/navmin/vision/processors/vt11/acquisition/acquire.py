@@ -134,6 +134,7 @@ class Vt11AcquisitionAttempt:
         target_identity_weights: Mapping[str, float] | None = None,
         candidate_id: int | None = None,
         train_click_xy: tuple[float, float] | None = None,
+        source_timestamp_s: float | None = None,
     ) -> None:
         settings = runtime_settings or Vt11RuntimeSettings()
         settings.validate()
@@ -182,6 +183,9 @@ class Vt11AcquisitionAttempt:
         self._frames: dict[int, np.ndarray] = {
             self.start_frame: frame_bgr.copy()
         }
+        self._source_timestamps_s: dict[int, float | None] = {
+            self.start_frame: source_timestamp_s
+        }
         self.result: Vt11AcquisitionResult | None = None
         self.done = False
         if self.selected_candidate is None:
@@ -200,6 +204,7 @@ class Vt11AcquisitionAttempt:
             )
             self.done = True
             self._frames.clear()
+            self._source_timestamps_s.clear()
         elif self.required_window_frames == 1:
             self._finish()
 
@@ -210,10 +215,17 @@ class Vt11AcquisitionAttempt:
     def collection_state_sizes(self) -> dict[str, int]:
         return {
             "raw_frames": len(self._frames),
+            "source_timestamps": len(self._source_timestamps_s),
             "required_window_frames": self.required_window_frames,
         }
 
-    def step(self, frame_index: int, frame_bgr: np.ndarray) -> Vt11AcquisitionResult | None:
+    def step(
+        self,
+        frame_index: int,
+        frame_bgr: np.ndarray,
+        *,
+        source_timestamp_s: float | None = None,
+    ) -> Vt11AcquisitionResult | None:
         if self.done:
             raise RuntimeError("acquisition attempt is already complete")
         if int(frame_index) != self.next_frame_index:
@@ -223,6 +235,7 @@ class Vt11AcquisitionAttempt:
         if frame_bgr.shape[:2] != (self.frame_height, self.frame_width):
             raise ValueError("frame dimensions do not match acquisition attempt")
         self._frames[int(frame_index)] = frame_bgr.copy()
+        self._source_timestamps_s[int(frame_index)] = source_timestamp_s
         self.next_frame_index += 1
         if len(self._frames) >= self.required_window_frames:
             self._finish()
@@ -286,6 +299,27 @@ class Vt11AcquisitionAttempt:
                         f"required={len(catch_up)}, limit={limit}"
                     )
                 else:
+                    session_detector = cfg.detector
+                    session_tracking = cfg.tracking
+                    session_reacquisition = cfg.reacquisition
+                    if self.runtime_settings.experimental_rev6:
+                        from navmin.vision.processors.vt11.rev6_profile import (
+                            apply_rev6_tracking_profile,
+                        )
+
+                        (
+                            session_detector,
+                            session_tracking,
+                            session_reacquisition,
+                        ) = apply_rev6_tracking_profile(
+                            session_detector,
+                            session_tracking,
+                            session_reacquisition,
+                            is_thermal=bool(
+                                train.thermal_profile is not None
+                                and train.thermal_profile.is_thermal
+                            ),
+                        )
                     target_session = Vt11TargetSession(
                         frame_width=self.frame_width,
                         frame_height=self.frame_height,
@@ -299,9 +333,9 @@ class Vt11AcquisitionAttempt:
                         initial_history_frames=[
                             item.frame_index for item in selected_train
                         ],
-                        detector_config=cfg.detector,
-                        tracking_config=cfg.tracking,
-                        reacquisition_config=cfg.reacquisition,
+                        detector_config=session_detector,
+                        tracking_config=session_tracking,
+                        reacquisition_config=session_reacquisition,
                         identity_weights=(
                             cfg.identity_weights
                             if self.target_identity_weights is None
@@ -312,7 +346,13 @@ class Vt11AcquisitionAttempt:
                         live_features=self.live_features,
                     )
                     for replay_index, replay_frame in catch_up:
-                        target_session.step(replay_index, replay_frame)
+                        target_session.step(
+                            replay_index,
+                            replay_frame,
+                            source_timestamp_s=self._source_timestamps_s.get(
+                                replay_index
+                            ),
+                        )
                         replayed += 1
                         if target_session.terminal_status is not None:
                             continuation_error = (
@@ -335,6 +375,7 @@ class Vt11AcquisitionAttempt:
         )
         self.done = True
         self._frames.clear()
+        self._source_timestamps_s.clear()
 
 
 __all__ = [

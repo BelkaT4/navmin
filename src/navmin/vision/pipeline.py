@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from threading import Lock
 from time import monotonic_ns
@@ -390,6 +390,7 @@ class VisionPipeline:
         """Replace the owner-thread processor before starting a new generation."""
         if processor is None:
             raise TypeError("processor must not be None")
+        self._processor.reset()
         self._processor = processor
 
     def apply_processor_runtime_settings(self, settings: VisionRuntimeSettings) -> None:
@@ -861,7 +862,14 @@ class VisionPipeline:
                 )
             )
         processing_end_ns = monotonic_ns()
-        profile = getattr(getattr(self._processor, "settings_snapshot", None), "profile", None)
+        settings_snapshot = getattr(self._processor, "settings_snapshot", None)
+        profile = getattr(settings_snapshot, "profile", None)
+        integration_settings = getattr(settings_snapshot, "integration_settings", {})
+        experimental_rev6 = bool(
+            integration_settings.get("experimental_rev6", False)
+            if isinstance(integration_settings, Mapping)
+            else False
+        )
         identity_map = getattr(self._corrector, "_identity_map", None)
         emit_event(
             LOGGER,
@@ -876,6 +884,7 @@ class VisionPipeline:
             correction_applied=None if identity_map is None else not bool(identity_map),
             processor_class=type(self._processor).__name__,
             processor_profile=profile,
+            experimental_rev6=experimental_rev6,
             processing_enabled=self._processing_enabled,
             result_delivered=True,
             result_drop_reason=None,

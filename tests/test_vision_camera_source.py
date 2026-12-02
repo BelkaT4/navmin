@@ -642,7 +642,36 @@ def test_build_camera_worker_routes_configured_vt11_through_production_factory()
     assert processor.settings_snapshot.profile == "thermal"
 
 
-def test_camera_worker_runtime_processor_switch_starts_new_generation() -> None:
+def test_build_camera_worker_enables_rev6_only_for_configured_day_profile() -> None:
+    config = camera_config(
+        source=rtp_source_config(bind_address="0.0.0.0", port=8889),
+        processing_enabled=False,
+        vision_processor_class="Vt11VisionProcessor",
+        vision_processor_profile="day",
+    )
+
+    worker = build_camera_worker(
+        camera=CameraRole.STEREO_LEFT,
+        config=config,
+        corrector=overview_corrector(overview_calibration()),
+        experimental_rev6=True,
+    )
+
+    processor = worker.pipeline._processor
+    assert isinstance(processor, Vt11VisionProcessor)
+    assert processor.settings_snapshot.profile == "day"
+    assert processor.settings_snapshot.integration_settings["experimental_rev6"] is True
+
+
+@pytest.mark.parametrize(
+    ("profile", "requested_rev6", "expected_rev6"),
+    [("thermal", False, False), ("day", True, True)],
+)
+def test_camera_worker_runtime_processor_switch_starts_new_generation(
+    profile: str,
+    requested_rev6: bool,
+    expected_rev6: bool,
+) -> None:
     source = InMemoryFrameSource()
     pipeline = VisionPipeline(
         camera=CameraRole.OVERVIEW,
@@ -658,13 +687,105 @@ def test_camera_worker_runtime_processor_switch_starts_new_generation() -> None:
     worker.start()
     _wait_until(lambda: pipeline.generation == 1)
 
-    selection = VisionProcessorSelection("Vt11VisionProcessor", "thermal")
+    selection = VisionProcessorSelection(
+        "Vt11VisionProcessor",
+        profile,
+        experimental_rev6=requested_rev6,
+    )
     worker.submit_processor_selection(selection)
 
     _wait_until(lambda: pipeline.generation == 2)
     assert worker.processor_selection == selection
     assert isinstance(pipeline._processor, Vt11VisionProcessor)
-    assert pipeline._processor.settings_snapshot.profile == "thermal"
+    assert pipeline._processor.settings_snapshot.profile == profile
+    assert (
+        pipeline._processor.settings_snapshot.integration_settings["experimental_rev6"]
+        is expected_rev6
+    )
+    assert worker.stop(timeout=1.0)
+
+
+def test_pipeline_processor_replacement_closes_old_vt11_session_before_swap() -> None:
+    old_processor = Vt11VisionProcessor(profile_name="day")
+
+    class _SessionCloseSpy:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    session = _SessionCloseSpy()
+    old_processor._target_session = session  # type: ignore[assignment]
+    replacement = Vt11VisionProcessor(profile_name="day")
+    pipeline = VisionPipeline(
+        camera=CameraRole.OVERVIEW,
+        corrector=overview_corrector(overview_calibration()),
+        processor=old_processor,
+        processing_enabled=False,
+    )
+
+    pipeline.replace_processor(replacement)
+
+    assert session.closed
+    assert old_processor._target_session is None
+    assert pipeline._processor is replacement
+
+
+def test_camera_worker_rev6_checkbox_switch_is_new_generation_not_hot_toggle() -> None:
+    source = InMemoryFrameSource()
+    initial = Vt11VisionProcessor(profile_name="day")
+    pipeline = VisionPipeline(
+        camera=CameraRole.OVERVIEW,
+        corrector=overview_corrector(overview_calibration()),
+        processor=initial,
+        processing_enabled=False,
+    )
+    worker = CameraWorker(
+        source=source,
+        pipeline=pipeline,
+        idle_wait_s=0.005,
+        processor_selection=VisionProcessorSelection("Vt11VisionProcessor", "day"),
+    )
+    worker.start()
+    _wait_until(lambda: pipeline.generation == 1)
+    first_processor = pipeline._processor
+
+    worker.submit_processor_selection(
+        VisionProcessorSelection(
+            "Vt11VisionProcessor",
+            "day",
+            experimental_rev6=True,
+        )
+    )
+
+    _wait_until(lambda: pipeline.generation == 2)
+    second_processor = pipeline._processor
+    assert second_processor is not first_processor
+    assert isinstance(second_processor, Vt11VisionProcessor)
+    assert second_processor.settings_snapshot.profile == "day"
+    assert (
+        second_processor.settings_snapshot.integration_settings["experimental_rev6"]
+        is True
+    )
+    assert second_processor._target_session is None
+
+    worker.submit_processor_selection(
+        VisionProcessorSelection(
+            "Vt11VisionProcessor",
+            "day",
+            experimental_rev6=False,
+        )
+    )
+    _wait_until(lambda: pipeline.generation == 3)
+    third_processor = pipeline._processor
+    assert third_processor is not second_processor
+    assert isinstance(third_processor, Vt11VisionProcessor)
+    assert third_processor.settings_snapshot.profile == "day"
+    assert (
+        third_processor.settings_snapshot.integration_settings["experimental_rev6"]
+        is False
+    )
+    assert third_processor._target_session is None
     assert worker.stop(timeout=1.0)
 
 

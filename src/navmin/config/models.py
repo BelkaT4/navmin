@@ -346,6 +346,7 @@ class OperatorInputConfig:
 
 @dataclass(frozen=True)
 class Vt11UiConfig:
+    experimental_rev6: bool = True
     low_light_blur_mode: bool = False
     auto_select_candidate_on_first_click: bool = False
     candidate_click_tolerance_px: int = 15

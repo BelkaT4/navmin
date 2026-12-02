@@ -41,10 +41,13 @@ def _config_dataclass[ConfigT](
 @dataclass(frozen=True)
 class Vt11RuntimeSettings:
     max_retrospective_replay_frames: int = 6
+    experimental_rev6: bool = False
 
     def validate(self) -> None:
         if not 0 <= self.max_retrospective_replay_frames <= 6:
             raise ValueError("max_retrospective_replay_frames must be in [0, 6]")
+        if not isinstance(self.experimental_rev6, bool):
+            raise TypeError("experimental_rev6 must be bool")
 
 
 @dataclass(frozen=True)

@@ -13,7 +13,8 @@
         },
         "processing-enabled": true,
         "vision-processor-class": "Vt11VisionProcessor",
-        "calibration-file": "../calibration/overview_day.json"
+        "calibration-file": "../calibration/overview_day.json",
+        "vision-processor-profile": "day"
       },
       "stereo-left": {
         "enabled": true,
@@ -24,7 +25,8 @@
           "buffer-size": 1
         },
         "processing-enabled": true,
-        "vision-processor-class": "Vt11VisionProcessor"
+        "vision-processor-class": "Vt11VisionProcessor",
+        "vision-processor-profile": "day"
       },
       "stereo-right": {
         "enabled": false,

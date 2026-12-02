@@ -1007,6 +1007,61 @@ def test_ui_vt11_low_light_setting_queues_one_atomic_runtime_update_per_camera(
     assert all(len(items) == 1 for items in queued.values())
 
 
+def test_ui_vt11_rev6_setting_restarts_only_active_day_processors(
+    monkeypatch,
+) -> None:
+    runtime, _sources, _endpoint = _injected_runtime(stereo_right_enabled=True)
+
+    day = VisionProcessorSelection(
+        "Vt11VisionProcessor",
+        "day",
+        experimental_rev6=True,
+    )
+    thermal = VisionProcessorSelection("Vt11VisionProcessor", "thermal")
+    runtime.ui_dependencies.apply_vision_processor_selection(CameraRole.OVERVIEW, day)
+    runtime.ui_dependencies.apply_vision_processor_selection(
+        CameraRole.STEREO_LEFT, thermal
+    )
+
+    queued: dict[CameraRole, list[VisionProcessorSelection]] = {
+        camera: [] for camera in runtime.camera_workers
+    }
+    for camera, worker in runtime.camera_workers.items():
+        monkeypatch.setattr(
+            worker,
+            "submit_processor_selection",
+            queued[camera].append,
+        )
+
+    disabled = replace(
+        runtime.ui_dependencies.ui_config.vt11,
+        experimental_rev6=False,
+    )
+    runtime.ui_dependencies.apply_vt11_ui_config(disabled)
+
+    assert queued[CameraRole.OVERVIEW] == [
+        VisionProcessorSelection(
+            "Vt11VisionProcessor",
+            "day",
+            experimental_rev6=False,
+        )
+    ]
+    assert queued[CameraRole.STEREO_LEFT] == []
+    assert queued[CameraRole.STEREO_RIGHT] == []
+    assert (
+        runtime.ui_dependencies.vision_processor_selections[
+            CameraRole.OVERVIEW
+        ].experimental_rev6
+        is False
+    )
+    assert (
+        runtime.ui_dependencies.vision_processor_selections[
+            CameraRole.STEREO_LEFT
+        ].experimental_rev6
+        is False
+    )
+
+
 def test_motion_calibration_profile_is_temporary_bounded_and_restored_once(
     monkeypatch,
 ) -> None:

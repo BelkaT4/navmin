@@ -13,6 +13,8 @@ from navmin.contracts import (
     BBox,
     CameraRole,
     FramePacket,
+    FrameSourceTimestamp,
+    FrameTimestampSource,
     TargetAcquired,
     TargetAcquisitionFailed,
     TargetAcquisitionFailureReason,
@@ -52,13 +54,21 @@ class _FakeSession:
         self.next_frame_index = next_frame_index
         self._steps = deque(steps)
         self.seen_frames: list[int] = []
+        self.seen_source_timestamps_s: list[float | None] = []
         self.terminal_status: str | None = None
         self.closed = False
 
-    def step(self, frame_index: int, frame: np.ndarray) -> TargetSessionStep:
+    def step(
+        self,
+        frame_index: int,
+        frame: np.ndarray,
+        *,
+        source_timestamp_s: float | None = None,
+    ) -> TargetSessionStep:
         del frame
         assert frame_index == self.next_frame_index
         self.seen_frames.append(frame_index)
+        self.seen_source_timestamps_s.append(source_timestamp_s)
         self.next_frame_index += 1
         if self._steps:
             step = self._steps.popleft()
@@ -81,11 +91,11 @@ def _install_acquisition_plans(
         instances: ClassVar[list[_PlannedAttempt]] = []
 
         def __init__(self, *, frame_index: int, **kwargs) -> None:
-            del kwargs
             self.plan = pending.popleft()
             self.start_frame = frame_index
             self.next_frame_index = frame_index + 1
             self.seen_frames = [frame_index]
+            self.seen_source_timestamps_s = [kwargs.get("source_timestamp_s")]
             self.done = False
             self.result = None
             self.selection = SimpleNamespace(frame_index=frame_index)
@@ -117,10 +127,17 @@ def _install_acquisition_plans(
             )
             self.done = True
 
-        def step(self, frame_index: int, frame: np.ndarray):
+        def step(
+            self,
+            frame_index: int,
+            frame: np.ndarray,
+            *,
+            source_timestamp_s: float | None = None,
+        ):
             del frame
             assert frame_index == self.next_frame_index
             self.seen_frames.append(frame_index)
+            self.seen_source_timestamps_s.append(source_timestamp_s)
             self.next_frame_index += 1
             if len(self.seen_frames) == self.plan.required_frames:
                 self._finish()
@@ -138,6 +155,8 @@ def _packet(
     frame_id: int,
     *,
     timestamp_ns: int | None = None,
+    source_timestamp_ns: int | None = None,
+    source_timestamp_source: FrameTimestampSource = FrameTimestampSource.SENSOR_RTP_PTS,
     generation: int = 1,
     image: np.ndarray | None = None,
 ) -> FramePacket:
@@ -153,6 +172,14 @@ def _packet(
             frame_id * 100_000_000 if timestamp_ns is None else timestamp_ns
         ),
         image=image,
+        source_timestamp=(
+            None
+            if source_timestamp_ns is None
+            else FrameSourceTimestamp(
+                source=source_timestamp_source,
+                timestamp_ns=source_timestamp_ns,
+            )
+        ),
     )
 
 
@@ -538,6 +565,24 @@ def test_new_select_same_object_creates_new_episode_and_new_id(
     assert second.target.track_id == 2
     assert old_session.closed
 
+
+
+def test_active_target_uses_exact_frame_source_timestamp_without_receive_fallback() -> None:
+    session = _FakeSession(11, (_track_step(11, status="LOW_CONFIDENCE"),) * 2)
+    processor = Vt11VisionProcessor(profile_name="day")
+    _retain(processor, (10,))
+    _activate_target(processor, session, track_id=7)
+
+    processor.process(
+        _packet(
+            11,
+            timestamp_ns=9_900_000_000,
+            source_timestamp_ns=1_234_000_000,
+        )
+    )
+    processor.process(_packet(12, timestamp_ns=10_000_000_000))
+
+    assert session.seen_source_timestamps_s == [1.234, None]
 
 def test_track_and_reacq_status_mapping_preserves_one_public_id() -> None:
     candidate = _candidate()

@@ -298,6 +298,19 @@ def _stereo_calibration_json(path: Path) -> None:
                 "--backend",
                 "vt11",
                 "--profile",
+                "day",
+                "--rev6",
+            ],
+            PlaybackBackend.VT11,
+            "day",
+            CameraRole.OVERVIEW,
+        ),
+        (
+            [
+                "video.avi",
+                "--backend",
+                "vt11",
+                "--profile",
                 "thermal",
                 "--camera-role",
                 "stereo-left",
@@ -330,6 +343,7 @@ def test_cli_accepts_supported_backend_profile_and_camera_combinations(
 
     assert options.backend is backend
     assert options.profile == profile
+    assert options.experimental_rev6 is ("--rev6" in argv)
     assert options.camera_role is camera
 
 
@@ -339,6 +353,8 @@ def test_cli_accepts_supported_backend_profile_and_camera_combinations(
         ["video.avi", "--backend", "vt11"],
         ["video.avi", "--backend", "legacy14", "--profile", "day"],
         ["video.avi", "--backend", "legacy14", "--vt11-config", "custom.yaml"],
+        ["video.avi", "--backend", "legacy14", "--rev6"],
+        ["video.avi", "--backend", "vt11", "--profile", "thermal", "--rev6"],
     ],
 )
 def test_cli_rejects_backend_specific_argument_mismatches(argv) -> None:
@@ -649,11 +665,13 @@ def test_playback_factory_uses_real_legacy14_and_vt11_processors(tmp_path) -> No
             video_path=tmp_path / "video.avi",
             backend=PlaybackBackend.VT11,
             profile="day",
+            experimental_rev6=True,
             vt11_config_path=custom_config,
         )
     )
     assert isinstance(vt11, Vt11VisionProcessor)
     assert vt11.settings_snapshot.profile == "day"
+    assert vt11.settings_snapshot.integration_settings["experimental_rev6"] is True
     assert vt11.settings_snapshot.config_identity == str(custom_config.resolve())
 
 
@@ -886,7 +904,8 @@ def test_vt11_run_json_records_profile_and_settings_snapshot(tmp_path) -> None:
         PlaybackOptions(
             video_path=path,
             backend=PlaybackBackend.VT11,
-            profile="thermal",
+            profile="day",
+            experimental_rev6=True,
             fps_override=1000.0,
         ),
         clock_ns=_IncrementingClock(),
@@ -898,7 +917,9 @@ def test_vt11_run_json_records_profile_and_settings_snapshot(tmp_path) -> None:
     metadata = json.loads((result.run_dir / "run.json").read_text(encoding="utf-8"))
 
     assert metadata["backend"] == "vt11"
-    assert metadata["vt11"]["profile"] == "thermal"
+    assert metadata["vt11"]["profile"] == "day"
+    assert metadata["vt11"]["experimental_rev6"] is True
+    assert metadata["vt11"]["integration_settings"]["experimental_rev6"] is True
     assert metadata["vt11"]["config_identity"] == "bundled:default.yaml"
     assert len(metadata["vt11"]["source_config_sha256"]) == 64
     assert isinstance(metadata["vt11"]["effective_config"], dict)

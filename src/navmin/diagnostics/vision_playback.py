@@ -30,6 +30,8 @@ from navmin.contracts import (
     CameraRole,
     ClearTargetSelection,
     FramePacket,
+    FrameSourceTimestamp,
+    FrameTimestampSource,
     TargetAcquired,
     TargetAcquisitionFailed,
     TargetLifecycleEvent,
@@ -40,6 +42,7 @@ from navmin.vision.pipeline import overview_corrector, stereo_left_corrector
 from navmin.vision.processor import VisionProcessor, VisionProcessorOutput
 from navmin.vision.processors import Legacy14VisionProcessor
 from navmin.vision.processors.vt11 import Vt11VisionProcessor
+from navmin.vision.processors.vt11.runtime_config import Vt11RuntimeSettings
 
 _GENERATION = 1
 _DEFAULT_LOG_ROOT = Path("logs/vision-playback")
@@ -78,6 +81,7 @@ class PlaybackOptions:
     backend: PlaybackBackend
     camera_role: CameraRole = CameraRole.OVERVIEW
     profile: Literal["day", "thermal"] | None = None
+    experimental_rev6: bool = False
     vt11_config_path: Path | None = None
     fps_override: float | None = None
     correction_config_path: Path | None = None
@@ -137,6 +141,10 @@ def validate_playback_options(options: PlaybackOptions) -> None:
             raise PlaybackConfigurationError(
                 "--profile day|thermal is required for --backend vt11"
             )
+        if options.experimental_rev6 and options.profile != "day":
+            raise PlaybackConfigurationError(
+                "--rev6 is only valid with --backend vt11 --profile day"
+            )
     else:
         if options.profile is not None:
             raise PlaybackConfigurationError(
@@ -145,6 +153,10 @@ def validate_playback_options(options: PlaybackOptions) -> None:
         if options.vt11_config_path is not None:
             raise PlaybackConfigurationError(
                 "--vt11-config is only valid with --backend vt11"
+            )
+        if options.experimental_rev6:
+            raise PlaybackConfigurationError(
+                "--rev6 is only valid with --backend vt11 --profile day"
             )
 
     if options.fps_override is not None and (
@@ -184,6 +196,9 @@ def create_playback_processor(options: PlaybackOptions) -> VisionProcessor:
     return Vt11VisionProcessor(
         profile_name=options.profile,
         config_path=options.vt11_config_path,
+        runtime_settings=Vt11RuntimeSettings(
+            experimental_rev6=options.experimental_rev6
+        ),
     )
 
 
@@ -652,6 +667,9 @@ class VisionPlaybackSession:
             snapshot = self.processor.settings_snapshot
             vt11_mapping = {
                 "profile": snapshot.profile,
+                "experimental_rev6": bool(
+                    snapshot.integration_settings["experimental_rev6"]
+                ),
                 "config_identity": snapshot.config_identity,
                 "source_config_sha256": snapshot.source_config_sha256,
                 "checkpoint": snapshot.checkpoint,
@@ -831,6 +849,10 @@ class VisionPlaybackSession:
             capture_id=None,
             receive_timestamp_ns=frame_started_ns,
             image=working,
+            source_timestamp=FrameSourceTimestamp(
+                source=FrameTimestampSource.RECEIVE_TIME,
+                timestamp_ns=frame_started_ns,
+            ),
         )
         output = self.processor.process(packet)
         self.last_output = output
@@ -888,7 +910,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  python tools/run_vision_playback_diagnostic.py video.mp4 --backend legacy14\n"
             "  python tools/run_vision_playback_diagnostic.py video.mp4 "
-            "--backend vt11 --profile day\n"
+            "--backend vt11 --profile day --rev6\n"
             "  python tools/run_vision_playback_diagnostic.py video.mp4 "
             "--backend vt11 --profile thermal --fps 25\n\n"
             "Mouse controls:\n"
@@ -907,6 +929,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
         required=True,
     )
     parser.add_argument("--profile", choices=("day", "thermal"))
+    parser.add_argument(
+        "--rev6",
+        action="store_true",
+        help="Enable REV6 extensions for VT11 DAY. Disabled unless requested.",
+    )
     parser.add_argument("--vt11-config", type=Path)
     parser.add_argument("--fps", type=_positive_finite_float)
     parser.add_argument(
@@ -932,6 +959,7 @@ def parse_playback_options(argv: Sequence[str] | None = None) -> PlaybackOptions
         backend=PlaybackBackend(args.backend),
         camera_role=_CAMERA_ROLE_BY_CLI[args.camera_role],
         profile=args.profile,
+        experimental_rev6=args.rev6,
         vt11_config_path=args.vt11_config,
         fps_override=args.fps,
         correction_config_path=args.correction_config,

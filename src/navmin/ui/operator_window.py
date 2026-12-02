@@ -429,6 +429,9 @@ class OperatorWindow(QWidget):
             detector.currentIndexChanged.connect(
                 lambda _index, cam=camera: self._detector_changed(cam)
             )
+            profile.currentIndexChanged.connect(
+                lambda _index: self._sync_vt11_low_light_availability()
+            )
             apply_button.clicked.connect(
                 lambda _checked=False, cam=camera: self._apply_detector_selection(cam)
             )
@@ -479,6 +482,13 @@ class OperatorWindow(QWidget):
         self.vt11_candidate_tolerance_input.setToolTip(
             "Максимальное расстояние от клика до рамки кандидата при выборе цели."
         )
+        self.vt11_rev6_checkbox = QCheckBox("Улучшенное сопровождение REV6")
+        self.vt11_rev6_checkbox.setToolTip(
+            "Только VT11 DAY. Изменение REV6 закрывает текущую target session и "
+            "создаёт новую camera generation; цель после этого выбирается заново."
+        )
+        self.vt11_rev6_note_label = QLabel("")
+        self.vt11_rev6_note_label.setWordWrap(True)
         self.vt11_low_light_blur_checkbox = QCheckBox("Слабое освещение / смаз")
         self.vt11_low_light_blur_checkbox.setToolTip(
             "Только VT11 DAY: на лету одновременно включает blur-aware identity, "
@@ -493,6 +503,7 @@ class OperatorWindow(QWidget):
         self.vt11_candidate_tolerance_input.valueChanged.connect(
             self._apply_vt11_ui_config
         )
+        self.vt11_rev6_checkbox.stateChanged.connect(self._apply_vt11_ui_config)
         self.vt11_low_light_blur_checkbox.stateChanged.connect(
             self._apply_vt11_ui_config
         )
@@ -507,6 +518,7 @@ class OperatorWindow(QWidget):
             self.vt11_candidate_tolerance_input.setValue(
                 config.candidate_click_tolerance_px
             )
+            self.vt11_rev6_checkbox.setChecked(config.experimental_rev6)
             self.vt11_low_light_blur_checkbox.setChecked(
                 config.low_light_blur_mode
             )
@@ -514,24 +526,47 @@ class OperatorWindow(QWidget):
             self._syncing_vt11_ui = False
 
     def _sync_vt11_low_light_availability(self) -> None:
-        vt11_profiles = [
-            selection.profile_name
-            for camera, selection in self._vision_processor_selections.items()
-            if camera in self._available_cameras
-            and selection.class_name == VT11_VISION_PROCESSOR_CLASS
-        ]
+        vt11_profiles: list[str] = []
+        for camera in self._available_cameras:
+            controls = self.detector_controls.get(camera)
+            if controls is None:
+                continue
+            detector = controls["detector"]
+            profile = controls["profile"]
+            assert isinstance(detector, QComboBox)
+            assert isinstance(profile, QComboBox)
+            if str(detector.currentData()) == VT11_VISION_PROCESSOR_CLASS:
+                vt11_profiles.append(str(profile.currentData()))
         has_day = "day" in vt11_profiles
         has_thermal = "thermal" in vt11_profiles
+        self.vt11_rev6_checkbox.blockSignals(True)
+        try:
+            self.vt11_rev6_checkbox.setChecked(
+                self._vt11_ui_config.experimental_rev6 if has_day else False
+            )
+        finally:
+            self.vt11_rev6_checkbox.blockSignals(False)
+        self.vt11_rev6_checkbox.setEnabled(has_day)
         self.vt11_low_light_blur_checkbox.setEnabled(has_day)
         if has_day:
+            self.vt11_rev6_note_label.setText(
+                "REV6 применяется только к VT11 DAY. Изменение перезапускает "
+                "DAY processor/session; THERMAL всегда использует REV6 OFF."
+            )
             self.vt11_low_light_note_label.setText(
                 "Настройка применяется только к VT11 DAY; THERMAL её игнорирует."
             )
         elif has_thermal:
+            self.vt11_rev6_note_label.setText(
+                "Недоступно: настроенные VT11 используют профиль THERMAL; REV6 OFF."
+            )
             self.vt11_low_light_note_label.setText(
                 "Недоступно: настроенные VT11 используют профиль THERMAL."
             )
         else:
+            self.vt11_rev6_note_label.setText(
+                "Недоступно: профиль VT11 DAY сейчас не выбран."
+            )
             self.vt11_low_light_note_label.setText(
                 "Недоступно: профиль VT11 DAY сейчас не выбран."
             )
@@ -540,6 +575,7 @@ class OperatorWindow(QWidget):
         if self._syncing_vt11_ui:
             return
         config = Vt11UiConfig(
+            experimental_rev6=self.vt11_rev6_checkbox.isChecked(),
             low_light_blur_mode=self.vt11_low_light_blur_checkbox.isChecked(),
             auto_select_candidate_on_first_click=(
                 self.vt11_auto_select_checkbox.isChecked()
@@ -553,11 +589,23 @@ class OperatorWindow(QWidget):
             self._on_vt11_ui_config_changed(config)
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             self._sync_vt11_controls(previous)
-            self.vt11_low_light_note_label.setText(
-                f"Ошибка применения VT11: {exc}"
-            )
+            message = f"Ошибка применения VT11: {exc}"
+            self.vt11_rev6_note_label.setText(message)
+            self.vt11_low_light_note_label.setText(message)
             return
         self._vt11_ui_config = config
+        self._vision_processor_selections = {
+            camera: (
+                replace(
+                    selection,
+                    experimental_rev6=config.experimental_rev6,
+                )
+                if selection.class_name == VT11_VISION_PROCESSOR_CLASS
+                and selection.profile_name == "day"
+                else selection
+            )
+            for camera, selection in self._vision_processor_selections.items()
+        }
         self._sync_vt11_low_light_availability()
 
     def _build_diagnostics_controls(self) -> None:
@@ -849,6 +897,8 @@ class OperatorWindow(QWidget):
 
         vt11_conditions_group = QGroupBox("VT11 — условия наблюдения")
         vt11_conditions_layout = QVBoxLayout(vt11_conditions_group)
+        vt11_conditions_layout.addWidget(self.vt11_rev6_checkbox)
+        vt11_conditions_layout.addWidget(self.vt11_rev6_note_label)
         vt11_conditions_layout.addWidget(self.vt11_low_light_blur_checkbox)
         vt11_conditions_layout.addWidget(self.vt11_low_light_note_label)
         layout.addWidget(vt11_conditions_group)
@@ -1254,6 +1304,7 @@ class OperatorWindow(QWidget):
             None,
         )
         profile.setEnabled(detector.isEnabled())
+        self._sync_vt11_low_light_availability()
 
     def _apply_detector_selection(self, camera: CameraRole) -> None:
         controls = self.detector_controls[camera]
@@ -1269,16 +1320,27 @@ class OperatorWindow(QWidget):
         class_name = str(detector.currentData())
         profile_name = str(profile.currentData())
         try:
-            selection = VisionProcessorSelection(class_name, profile_name)
+            selection = VisionProcessorSelection(
+                class_name,
+                profile_name,
+                experimental_rev6=(
+                    self._vt11_ui_config.experimental_rev6
+                    if class_name == VT11_VISION_PROCESSOR_CLASS
+                    and profile_name == "day"
+                    else False
+                ),
+            )
             callback(camera, selection)
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             status.setText(f"Ошибка: {exc}")
             return
         self._vision_processor_selections[camera] = selection
         self._sync_vt11_low_light_availability()
+        rev6_suffix = " / REV6" if selection.experimental_rev6 else ""
         status.setText(
             "Отправлено: "
-            f"{_PROCESSOR_LABELS[selection.class_name]} / {selection.profile_name}"
+            f"{_PROCESSOR_LABELS[selection.class_name]} / "
+            f"{selection.profile_name}{rev6_suffix}"
         )
 
     def _apply_camera_time_for_tracking(self, _state: int = 0) -> None:

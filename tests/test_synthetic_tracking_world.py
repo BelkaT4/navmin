@@ -640,6 +640,23 @@ def test_synthetic_closed_loop_runs_real_vt11_aiming_estimator_and_turret_chain(
     assert acceleration.mean_abs_error_yaw_deg < 0.25
 
 
+def test_synthetic_closed_loop_can_enable_rev6_with_simulated_source_time() -> None:
+    from navmin.diagnostics.synthetic_tracking_closed_loop import (
+        run_synthetic_tracking_closed_loop,
+    )
+
+    result = run_synthetic_tracking_closed_loop(
+        config_path="config/navmin.json",
+        frame_count=40,
+        sample_stride=4,
+        experimental_rev6=True,
+    )
+
+    assert result.status == "COMPLETE"
+    assert result.target_acquired_frame is not None
+    assert result.target_end_frame is None
+
+
 def test_synthetic_tracking_stereo_exact_pair_join_and_distance_path() -> None:
     from navmin.diagnostics.synthetic_tracking_stereo import (
         run_synthetic_tracking_stereo_diagnostic,
@@ -668,6 +685,23 @@ def test_synthetic_tracking_stereo_exact_pair_join_and_distance_path() -> None:
         sample.measured_disparity_px == pytest.approx(expected_disparity, abs=2.0)
         for sample in result.samples
     )
+
+
+def test_synthetic_tracking_stereo_can_enable_rev6_with_simulated_source_time() -> None:
+    from navmin.diagnostics.synthetic_tracking_stereo import (
+        run_synthetic_tracking_stereo_diagnostic,
+    )
+
+    result = run_synthetic_tracking_stereo_diagnostic(
+        frame_count=40,
+        selection_frame=8,
+        distance_stride=20,
+        experimental_rev6=True,
+    )
+
+    assert result.status == "PASS"
+    assert result.target_acquired_frame is not None
+    assert result.target_end_frame is None
 
 
 def test_synthetic_tracking_stereo_world_keeps_common_capture_and_constant_disparity() -> None:

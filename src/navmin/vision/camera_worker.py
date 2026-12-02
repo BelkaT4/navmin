@@ -305,12 +305,18 @@ def build_camera_worker(
     corrected_frame_sink: CorrectedFrameSink | None = None,
     idle_wait_s: float = 0.01,
     runtime_settings: VisionRuntimeSettings | None = None,
+    experimental_rev6: bool = False,
 ) -> CameraWorker:
     """Bind typed camera config to one decoded source and VisionPipeline."""
     source = source_factory(config)
     processor_selection = VisionProcessorSelection(
         config.vision_processor_class,
         config.vision_processor_profile,
+        experimental_rev6=(
+            experimental_rev6
+            and config.vision_processor_class == "Vt11VisionProcessor"
+            and config.vision_processor_profile == "day"
+        ),
     )
     pipeline = VisionPipeline(
         camera=camera,

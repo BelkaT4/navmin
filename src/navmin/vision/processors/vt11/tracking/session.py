@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from statistics import mean, median
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -176,6 +176,16 @@ class Vt11TargetSession:
             else None
         )
         self.adaptation_config = adapt_cfg
+        self.window_reconstructor = None
+        if (
+            detector_config.visible_window_reconstruction_enabled
+            and (thermal_profile is None or not thermal_profile.is_thermal)
+        ):
+            from navmin.vision.processors.vt11.tracking.window_reconstruction import (
+                WindowReconstructor,
+            )
+
+            self.window_reconstructor = WindowReconstructor(self.reference_bank)
         self.motion_history = [
             MotionPoint(int(fi), float(xy[0]), float(xy[1]))
             for fi, xy in zip(initial_history_frames, initial_history)
@@ -277,6 +287,7 @@ class Vt11TargetSession:
             reliable_scale_anchor=self.reliable_scale_anchor,
             initial_memory_freeze_until_frame=self._memory_freeze_until_frame,
             live_features=self.live_features,
+            window_reconstructor=self.window_reconstructor,
             _adaptation_event_history_limit=(
                 None
                 if self._collect_compatibility_history
@@ -315,7 +326,13 @@ class Vt11TargetSession:
         self._tracking_runtime = None
         self.next_frame_index = lost_frame + 1
 
-    def step(self, frame_index: int, frame: np.ndarray) -> TargetSessionStep:
+    def step(
+        self,
+        frame_index: int,
+        frame: np.ndarray,
+        *,
+        source_timestamp_s: float | None = None,
+    ) -> TargetSessionStep:
         if self.terminal_status is not None:
             raise RuntimeError("target session is terminal")
         if int(frame_index) != self.next_frame_index:
@@ -327,7 +344,7 @@ class Vt11TargetSession:
             runtime = self._tracking_runtime
             if runtime is None:
                 raise RuntimeError("TRACK runtime is not active")
-            item = runtime.step(frame)
+            item = runtime.step(frame, source_timestamp_s=source_timestamp_s)
             self.next_frame_index = runtime.next_frame_index
             self.final_frame = item.frame_index
             self.track_attempted_frames += 1
@@ -462,6 +479,13 @@ class Vt11TargetSession:
             sizes.update(
                 {f"runtime.{key}": value for key, value in runtime.collection_state_sizes().items()}
             )
+        if (
+            self.window_reconstructor is not None
+            and self.window_reconstructor.confirmation is not None
+        ):
+            confirmation = self.window_reconstructor.confirmation
+            sizes["window_confirmation_images"] = len(confirmation.images)
+            sizes["window_confirmation_hits"] = len(confirmation.hits)
         return sizes
 
     def stop(self) -> None:
@@ -473,6 +497,11 @@ class Vt11TargetSession:
             self._tracking_runtime.close()
         if self._reacquisition_runtime is not None:
             self._reacquisition_runtime.close()
+        if self.window_reconstructor is not None:
+            confirmation = self.window_reconstructor.confirmation
+            if confirmation is not None:
+                confirmation.reset()
+            self.window_reconstructor = None
 
 def _tracking_segment_result(
     *,
@@ -622,6 +651,7 @@ def run_tracking_session(
     progress_callback: LiveProgressCallback | None = None,
     stop_requested: StopRequested | None = None,
     thermal_profile: ThermalProfile | None = None,
+    frame_timestamp_reader: Callable[[int], float | None] | None = None,
 ) -> TrackingSessionResult:
     """Finite-video compatibility wrapper over :class:`Vt11TargetSession`."""
     session_cfg = session_config or TrackingSessionConfig()
@@ -699,7 +729,14 @@ def run_tracking_session(
 
             frame_index = session.next_frame_index
             _idx, frame = frame_reader(frame_index)
-            event = session.step(frame_index, frame)
+            source_timestamp_s = (
+                None
+                if frame_timestamp_reader is None
+                else frame_timestamp_reader(frame_index)
+            )
+            event = session.step(
+                frame_index, frame, source_timestamp_s=source_timestamp_s
+            )
             if progress_callback is not None:
                 progress_callback(
                     LiveFrameEvent(

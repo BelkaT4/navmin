@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 
 import pytest
 
@@ -230,6 +231,7 @@ def test_valid_schema_v9_builds_typed_immutable_snapshot() -> None:
     assert config.vision.distance.source is DistanceSource.MANUAL
     assert config.ui.default_camera is CameraRole.OVERVIEW
     assert config.ui.show_stereo_right_camera
+    assert config.ui.vt11.experimental_rev6
     assert not config.ui.vt11.low_light_blur_mode
     assert not config.ui.vt11.auto_select_candidate_on_first_click
     assert config.ui.vt11.candidate_click_tolerance_px == 15
@@ -246,6 +248,16 @@ def test_valid_schema_v9_builds_typed_immutable_snapshot() -> None:
 
     with pytest.raises(FrozenInstanceError):
         config.tracking_control.velocity_estimator.window_ms = 10  # type: ignore[misc]
+
+
+def test_packaged_day_and_thermal_configs_use_explicit_vt11_profiles() -> None:
+    root = Path(__file__).resolve().parents[1]
+    day = load_config(root / "config" / "day" / "navmin.json")
+    thermal = load_config(root / "config" / "thermal" / "navmin.json")
+
+    assert day.vision.cameras.overview.vision_processor_profile == "day"
+    assert day.vision.cameras.stereo_left.vision_processor_profile == "day"
+    assert thermal.vision.cameras.stereo_left.vision_processor_profile == "thermal"
 
 
 def test_tracking_control_round_trips_through_mapping() -> None:
@@ -497,6 +509,7 @@ def test_schema_v7_migrates_vt11_ui_defaults_in_memory() -> None:
     config = parse_config(data)
 
     assert config.schema_version == 9
+    assert config.ui.vt11.experimental_rev6
     assert not config.ui.vt11.low_light_blur_mode
     assert not config.ui.vt11.auto_select_candidate_on_first_click
     assert config.ui.vt11.candidate_click_tolerance_px == 15
@@ -624,6 +637,7 @@ def test_schema_v9_validates_vt11_candidate_click_tolerance(value) -> None:
 def test_schema_v9_vt11_ui_preferences_round_trip() -> None:
     data = _valid_config()
     data["ui"]["vt11"] = {
+        "experimental-rev6": False,
         "low-light-blur-mode": True,
         "auto-select-candidate-on-first-click": True,
         "candidate-click-tolerance-px": 27,
@@ -632,6 +646,7 @@ def test_schema_v9_vt11_ui_preferences_round_trip() -> None:
     config = parse_config(data)
     mapped = config_to_mapping(config)
 
+    assert not config.ui.vt11.experimental_rev6
     assert config.ui.vt11.low_light_blur_mode
     assert config.ui.vt11.auto_select_candidate_on_first_click
     assert config.ui.vt11.candidate_click_tolerance_px == 27

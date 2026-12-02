@@ -3,6 +3,7 @@ import inspect
 
 import cv2
 import numpy as np
+import pytest
 
 from navmin.vision.processors.vt11.acquisition.acquire import Vt11AcquisitionAttempt
 from navmin.vision.processors.vt11.acquisition.candidate_detector import (
@@ -15,6 +16,8 @@ from navmin.vision.processors.vt11.acquisition.initial_train import (
 )
 from navmin.vision.processors.vt11.acquisition.roi import make_operator_selection
 from navmin.vision.processors.vt11.config.loader import load_profile_config
+from navmin.vision.processors.vt11.rev6_profile import apply_rev6_tracking_profile
+from navmin.vision.processors.vt11.live_features import Vt11LiveFeatures
 from navmin.vision.processors.vt11.runtime_config import (
     Vt11ResolvedConfig,
     Vt11RuntimeSettings,
@@ -315,3 +318,247 @@ def test_live_session_has_no_five_cycle_limit_but_batch_keeps_it() -> None:
     assert live.reacq_successes > 5
     assert live.reacq_attempts > 5
     live.close()
+
+
+def test_rev6_runtime_setting_is_typed_and_default_off() -> None:
+    settings = Vt11RuntimeSettings()
+    settings.validate()
+    assert settings.experimental_rev6 is False
+
+    with pytest.raises(TypeError, match="experimental_rev6 must be bool"):
+        Vt11RuntimeSettings(experimental_rev6="yes").validate()  # type: ignore[arg-type]
+
+
+def test_rev6_tracking_profile_is_day_only_and_does_not_mutate_inputs() -> None:
+    detector = CandidateDetectorConfig()
+    tracking = replace(TrackingConfig(), global_shift_enabled=True)
+    reacquisition = replace(ReacquisitionConfig(), global_shift_enabled=True)
+
+    day_detector, day_tracking, day_reacquisition = apply_rev6_tracking_profile(
+        detector,
+        tracking,
+        reacquisition,
+        is_thermal=False,
+    )
+
+    assert detector.visible_component_split_enabled is False
+    assert detector.visible_window_reconstruction_enabled is False
+    assert tracking.global_shift_enabled is True
+    assert reacquisition.global_shift_enabled is True
+
+    assert day_detector.visible_component_split_enabled is True
+    assert day_detector.visible_window_reconstruction_enabled is True
+    assert day_detector.visible_window_confirmation_enabled is True
+    assert day_detector.visible_viewpoint_window_enabled is True
+    assert day_detector.visible_registered_seed_enabled is True
+    assert day_detector.visible_geometry_support_enabled is True
+    assert day_detector.visible_window_grouping_enabled is True
+    assert day_detector.visible_foreground_identity_enabled is False
+    assert day_detector.visible_window_handoff_enabled is True
+    assert day_detector.visible_window_pending_maneuver_enabled is True
+    assert day_tracking.global_shift_enabled is False
+    assert day_reacquisition.global_shift_enabled is False
+
+    thermal = apply_rev6_tracking_profile(
+        detector,
+        tracking,
+        reacquisition,
+        is_thermal=True,
+    )
+    assert thermal == (detector, tracking, reacquisition)
+
+
+def test_rev6_target_session_preserves_window_state_across_live_feature_toggle() -> None:
+    frames = _stationary_frames(12)
+    detector, train, selected, _reader = _train(frames)
+    detector, tracking, reacquisition = apply_rev6_tracking_profile(
+        detector,
+        TrackingConfig(min_confidence_gap=0.0),
+        ReacquisitionConfig(),
+        is_thermal=False,
+    )
+    live_features = Vt11LiveFeatures("day")
+    session = Vt11TargetSession(
+        frame_width=180,
+        frame_height=120,
+        start_frame=7,
+        reference_bank=train.reference_bank,
+        initial_history=[item.selected.center for item in selected],
+        initial_history_frames=[item.frame_index for item in selected],
+        detector_config=detector,
+        tracking_config=tracking,
+        reacquisition_config=reacquisition,
+        live_features=live_features,
+    )
+
+    reconstructor = session.window_reconstructor
+    assert reconstructor is not None
+    assert session._tracking_runtime is not None
+    assert session._tracking_runtime.window_reconstructor is reconstructor
+    assert session.detector_config.visible_window_reconstruction_enabled
+    assert session.detector_config.visible_window_confirmation_enabled
+
+    session.step(7, frames[7], source_timestamp_s=0.28)
+    assert live_features.set_low_light_blur_mode(True)
+    session.step(8, frames[8], source_timestamp_s=0.32)
+    assert session.window_reconstructor is reconstructor
+    assert session._tracking_runtime is not None
+    assert session._tracking_runtime.window_reconstructor is reconstructor
+    assert session.detector_config.visible_window_reconstruction_enabled
+    assert session.detector_config.visible_window_confirmation_enabled
+
+    assert live_features.set_low_light_blur_mode(False)
+    session.step(9, frames[9], source_timestamp_s=0.36)
+    assert session.window_reconstructor is reconstructor
+    assert session._tracking_runtime is not None
+    assert session._tracking_runtime.window_reconstructor is reconstructor
+
+    # TRACK segment recreation (the same boundary used after successful REACQ)
+    # must keep the one session-owned REV6 window state.
+    session._tracking_runtime.close()
+    session._start_tracking_runtime(session.next_frame_index)
+    assert session.window_reconstructor is reconstructor
+    assert session._tracking_runtime is not None
+    assert session._tracking_runtime.window_reconstructor is reconstructor
+
+    confirmation = reconstructor.confirmation
+    session.close()
+    assert session.window_reconstructor is None
+    if confirmation is not None:
+        assert not confirmation.images
+        assert not confirmation.hits
+
+
+def test_rev6_is_applied_only_after_confirmed_day_train() -> None:
+    frames = _frames(20)
+    resolved = Vt11ResolvedConfig.from_effective_config(
+        "day", load_profile_config("day")
+    )
+    assert not resolved.detector.visible_window_reconstruction_enabled
+
+    attempt = Vt11AcquisitionAttempt(
+        frame_index=0,
+        frame_bgr=frames[0],
+        click_xy=(43, 57),
+        frame_width=180,
+        frame_height=120,
+        resolved_config=resolved,
+        runtime_settings=Vt11RuntimeSettings(experimental_rev6=True),
+        source_timestamp_s=0.0,
+    )
+    assert not attempt.resolved_config.detector.visible_window_reconstruction_enabled
+    for frame_index in range(1, attempt.required_window_frames):
+        attempt.step(
+            frame_index,
+            frames[frame_index],
+            source_timestamp_s=frame_index * 0.1,
+        )
+
+    assert attempt.result is not None
+    assert attempt.result.decision == "CONFIRMED"
+    session = attempt.result.target_session
+    assert session is not None
+    assert session.detector_config.visible_component_split_enabled
+    assert session.detector_config.visible_window_reconstruction_enabled
+    assert session.detector_config.visible_window_confirmation_enabled
+    assert session.detector_config.visible_viewpoint_window_enabled
+    assert session.detector_config.visible_registered_seed_enabled
+    assert session.detector_config.visible_geometry_support_enabled
+    assert session.detector_config.visible_window_grouping_enabled
+    assert not session.detector_config.visible_foreground_identity_enabled
+    assert session.detector_config.visible_window_handoff_enabled
+    assert session.detector_config.visible_window_pending_maneuver_enabled
+    assert not resolved.detector.visible_component_split_enabled
+    assert not resolved.detector.visible_window_reconstruction_enabled
+    session.close()
+
+
+def test_rev6_retrospective_catchup_uses_exact_source_timestamps() -> None:
+    frames = _frames(20)
+    resolved = Vt11ResolvedConfig.from_effective_config(
+        "day", load_profile_config("day")
+    )
+    resolved = replace(
+        resolved,
+        initial_train=replace(
+            resolved.initial_train,
+            temporal_click_acquire_enabled=True,
+            temporal_click_bootstrap_frames=5,
+        ),
+    )
+    attempt = Vt11AcquisitionAttempt(
+        frame_index=0,
+        frame_bgr=frames[0],
+        click_xy=(43, 57),
+        frame_width=180,
+        frame_height=120,
+        resolved_config=resolved,
+        runtime_settings=Vt11RuntimeSettings(experimental_rev6=True),
+        source_timestamp_s=0.0,
+    )
+    for frame_index in range(1, attempt.required_window_frames):
+        assert attempt.collection_state_sizes()["source_timestamps"] <= (
+            attempt.required_window_frames
+        )
+        attempt.step(
+            frame_index,
+            frames[frame_index],
+            source_timestamp_s=frame_index * 0.1,
+        )
+
+    assert attempt.result is not None
+    assert attempt.result.retrospective_replay_frames == 4
+    session = attempt.result.target_session
+    assert session is not None
+    reconstructor = session.window_reconstructor
+    assert reconstructor is not None
+    confirmation = reconstructor.confirmation
+    assert confirmation is not None
+    assert confirmation.last_frame == 10
+    assert confirmation.last_time == 1.0
+    assert len(confirmation.images) == 4
+    assert attempt.collection_state_sizes()["source_timestamps"] == 0
+    session.close()
+
+
+def test_rev6_acquisition_window_state_stays_bounded() -> None:
+    frames = _frames(30)
+    resolved = Vt11ResolvedConfig.from_effective_config(
+        "day", load_profile_config("day")
+    )
+    attempt = Vt11AcquisitionAttempt(
+        frame_index=0,
+        frame_bgr=frames[0],
+        click_xy=(43, 57),
+        frame_width=180,
+        frame_height=120,
+        resolved_config=resolved,
+        runtime_settings=Vt11RuntimeSettings(experimental_rev6=True),
+        source_timestamp_s=0.0,
+    )
+    for frame_index in range(1, attempt.required_window_frames):
+        attempt.step(
+            frame_index,
+            frames[frame_index],
+            source_timestamp_s=frame_index * 0.04,
+        )
+    assert attempt.result is not None
+    assert attempt.result.decision == "CONFIRMED"
+    session = attempt.result.target_session
+    assert session is not None
+
+    while session.next_frame_index < len(frames) and session.terminal_status is None:
+        frame_index = session.next_frame_index
+        session.step(
+            frame_index,
+            frames[frame_index],
+            source_timestamp_s=frame_index * 0.04,
+        )
+        sizes = session.collection_state_sizes()
+        assert sizes.get("window_confirmation_images", 0) <= 8
+        assert sizes.get("window_confirmation_hits", 0) <= 4
+        assert sizes["motion_history"] <= 40
+        assert sizes.get("adaptation_events", 0) <= 32
+
+    assert session.next_frame_index == len(frames)
+    session.close()
