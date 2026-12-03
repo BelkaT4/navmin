@@ -9,8 +9,11 @@ from PyQt6.QtWidgets import QApplication, QWidget
 
 from navmin.config.models import (
     AxisDirection,
+    HatDirection,
     InputActionBindingsConfig,
     JoystickAxisBindingConfig,
+    JoystickButtonBindingConfig,
+    JoystickHatBindingConfig,
     KeyboardKeyBindingConfig,
     MouseButtonBindingConfig,
     OperatorInputConfig,
@@ -119,6 +122,155 @@ def test_keyboard_bindings_report_current_state_and_digital_edges(
         runtime.close()
         widget.close()
 
+
+
+def test_aim_point_keyboard_actions_use_default_arrow_bindings_and_edges(
+    qt_application: QApplication,
+) -> None:
+    backend = _FakeJoystickBackend()
+    runtime = OperatorInputRuntime(
+        config=OperatorInputConfig(enabled=True),
+        joystick_backend=backend,
+        start_timer=False,
+    )
+    widget = _widget(qt_application)
+    try:
+        QTest.keyPress(widget, Qt.Key.Key_Left)
+        first = runtime.poll_once()
+        held = runtime.poll_once()
+        assert first.aim_point_left_pressed is True
+        assert first.aim_point_left_activated is True
+        assert held.aim_point_left_pressed is True
+        assert held.aim_point_left_activated is False
+
+        QTest.keyRelease(widget, Qt.Key.Key_Left)
+        released = runtime.poll_once()
+        assert released.aim_point_left_pressed is False
+        QTest.keyPress(widget, Qt.Key.Key_Left)
+        assert runtime.poll_once().aim_point_left_activated is True
+        QTest.keyRelease(widget, Qt.Key.Key_Left)
+
+        for key, field in (
+            (Qt.Key.Key_Right, "aim_point_right_activated"),
+            (Qt.Key.Key_Up, "aim_point_up_activated"),
+            (Qt.Key.Key_Down, "aim_point_down_activated"),
+        ):
+            QTest.keyPress(widget, key)
+            assert getattr(runtime.poll_once(), field) is True
+            assert getattr(runtime.poll_once(), field) is False
+            QTest.keyRelease(widget, key)
+            runtime.poll_once()
+    finally:
+        runtime.close()
+        widget.close()
+
+
+def test_aim_point_second_binding_accepts_joystick_button_without_repeating(
+    qt_application: QApplication,
+) -> None:
+    del qt_application
+    backend = _FakeJoystickBackend()
+    base = OperatorInputConfig(enabled=True)
+    button = JoystickButtonBindingConfig(
+        device_guid="03000000-test-guid",
+        device_name="Test Stick",
+        button=1,
+    )
+    runtime = OperatorInputRuntime(
+        config=replace(
+            base,
+            bindings=replace(
+                base.bindings,
+                aim_point_left=replace(
+                    base.bindings.aim_point_left,
+                    binding_2=button,
+                ),
+            ),
+        ),
+        joystick_backend=backend,
+        start_timer=False,
+    )
+    try:
+        backend.states = (
+            replace(_joystick_state(0.0), buttons=(False, True)),
+        )
+        first = runtime.poll_once()
+        assert first.aim_point_left_pressed is True
+        assert first.aim_point_left_activated is True
+        assert runtime.poll_once().aim_point_left_activated is False
+
+        backend.states = (
+            replace(_joystick_state(0.0), buttons=(False, False)),
+        )
+        assert runtime.poll_once().aim_point_left_pressed is False
+
+        backend.states = (
+            replace(_joystick_state(0.0), buttons=(False, True)),
+        )
+        assert runtime.poll_once().aim_point_left_activated is True
+    finally:
+        runtime.close()
+
+
+def test_aim_point_axis_and_hat_require_release_before_next_activation(
+    qt_application: QApplication,
+) -> None:
+    del qt_application
+    backend = _FakeJoystickBackend()
+    base = OperatorInputConfig(enabled=True, deadzone=0.0)
+    axis = JoystickAxisBindingConfig(
+        device_guid="03000000-test-guid",
+        device_name="Test Stick",
+        axis=0,
+        direction=AxisDirection.POSITIVE,
+    )
+    hat = JoystickHatBindingConfig(
+        device_guid="03000000-test-guid",
+        device_name="Test Stick",
+        hat=0,
+        direction=HatDirection.UP,
+    )
+    runtime = OperatorInputRuntime(
+        config=replace(
+            base,
+            bindings=replace(
+                base.bindings,
+                aim_point_right=InputActionBindingsConfig(binding_2=axis),
+                aim_point_up=InputActionBindingsConfig(binding_2=hat),
+            ),
+        ),
+        joystick_backend=backend,
+        start_timer=False,
+    )
+    try:
+        backend.states = (_joystick_state(0.65),)
+        assert runtime.poll_once().aim_point_right_activated is True
+        backend.states = (_joystick_state(0.50),)
+        assert runtime.poll_once().aim_point_right_activated is False
+        backend.states = (_joystick_state(0.39),)
+        assert runtime.poll_once().aim_point_right_pressed is False
+        backend.states = (_joystick_state(0.61),)
+        assert runtime.poll_once().aim_point_right_activated is True
+
+        backend.states = (
+            replace(
+                _joystick_state(0.0),
+                hats=(frozenset({HatDirection.UP}),),
+            ),
+        )
+        assert runtime.poll_once().aim_point_up_activated is True
+        assert runtime.poll_once().aim_point_up_activated is False
+        backend.states = (_joystick_state(0.0),)
+        assert runtime.poll_once().aim_point_up_pressed is False
+        backend.states = (
+            replace(
+                _joystick_state(0.0),
+                hats=(frozenset({HatDirection.UP}),),
+            ),
+        )
+        assert runtime.poll_once().aim_point_up_activated is True
+    finally:
+        runtime.close()
 
 def test_mouse_button_binding_is_sampled_without_mouse_motion(
     qt_application: QApplication,

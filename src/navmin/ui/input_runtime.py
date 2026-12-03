@@ -49,6 +49,11 @@ class OperatorInputAction(Enum):
     DOWN = "down"
     TOGGLE_CONTROL_MODE = "toggle-control-mode"
     CROSSHAIR_ACTION = "crosshair-action"
+    AIM_POINT_TOGGLE = "aim-point-toggle"
+    AIM_POINT_LEFT = "aim-point-left"
+    AIM_POINT_RIGHT = "aim-point-right"
+    AIM_POINT_UP = "aim-point-up"
+    AIM_POINT_DOWN = "aim-point-down"
 
 
 _MOVEMENT_ACTIONS = (
@@ -60,6 +65,11 @@ _MOVEMENT_ACTIONS = (
 _DIGITAL_ACTIONS = (
     OperatorInputAction.TOGGLE_CONTROL_MODE,
     OperatorInputAction.CROSSHAIR_ACTION,
+    OperatorInputAction.AIM_POINT_TOGGLE,
+    OperatorInputAction.AIM_POINT_LEFT,
+    OperatorInputAction.AIM_POINT_RIGHT,
+    OperatorInputAction.AIM_POINT_UP,
+    OperatorInputAction.AIM_POINT_DOWN,
 )
 
 
@@ -88,6 +98,16 @@ class OperatorInputSnapshot:
     crosshair_action_pressed: bool = False
     toggle_control_mode_activated: bool = False
     crosshair_action_activated: bool = False
+    aim_point_toggle_pressed: bool = False
+    aim_point_left_pressed: bool = False
+    aim_point_right_pressed: bool = False
+    aim_point_up_pressed: bool = False
+    aim_point_down_pressed: bool = False
+    aim_point_toggle_activated: bool = False
+    aim_point_left_activated: bool = False
+    aim_point_right_activated: bool = False
+    aim_point_up_activated: bool = False
+    aim_point_down_activated: bool = False
     connected_joysticks: tuple[tuple[str, str], ...] = ()
     joystick_backend_ok: bool = True
 
@@ -482,6 +502,22 @@ class OperatorInputRuntime(QObject):
             crosshair_action_activated=activated[
                 OperatorInputAction.CROSSHAIR_ACTION
             ],
+            aim_point_toggle_pressed=digital_pressed[
+                OperatorInputAction.AIM_POINT_TOGGLE
+            ],
+            aim_point_left_pressed=digital_pressed[OperatorInputAction.AIM_POINT_LEFT],
+            aim_point_right_pressed=digital_pressed[
+                OperatorInputAction.AIM_POINT_RIGHT
+            ],
+            aim_point_up_pressed=digital_pressed[OperatorInputAction.AIM_POINT_UP],
+            aim_point_down_pressed=digital_pressed[OperatorInputAction.AIM_POINT_DOWN],
+            aim_point_toggle_activated=activated[
+                OperatorInputAction.AIM_POINT_TOGGLE
+            ],
+            aim_point_left_activated=activated[OperatorInputAction.AIM_POINT_LEFT],
+            aim_point_right_activated=activated[OperatorInputAction.AIM_POINT_RIGHT],
+            aim_point_up_activated=activated[OperatorInputAction.AIM_POINT_UP],
+            aim_point_down_activated=activated[OperatorInputAction.AIM_POINT_DOWN],
             connected_joysticks=connected_joysticks,
             joystick_backend_ok=self._backend_ok,
         )
@@ -642,6 +678,11 @@ class OperatorInputRuntime(QObject):
             OperatorInputAction.DOWN: bindings.down,
             OperatorInputAction.TOGGLE_CONTROL_MODE: bindings.toggle_control_mode,
             OperatorInputAction.CROSSHAIR_ACTION: bindings.crosshair_action,
+            OperatorInputAction.AIM_POINT_TOGGLE: bindings.aim_point_toggle,
+            OperatorInputAction.AIM_POINT_LEFT: bindings.aim_point_left,
+            OperatorInputAction.AIM_POINT_RIGHT: bindings.aim_point_right,
+            OperatorInputAction.AIM_POINT_UP: bindings.aim_point_up,
+            OperatorInputAction.AIM_POINT_DOWN: bindings.aim_point_down,
         }[action]
 
     def _action_value(
