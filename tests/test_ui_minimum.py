@@ -3850,6 +3850,213 @@ def test_aim_point_button_updates_authoritative_aiming_config(
     window.close()
 
 
+
+def test_both_aim_point_buttons_toggle_the_same_existing_mode(
+    qt_application: QApplication,
+) -> None:
+    window, _mediator_value, _turret, _bindings_value, _states = _window(
+        qt_application
+    )
+    try:
+        assert not window._aim_point_selection_active
+        QTest.mouseClick(window.aim_point_button, Qt.MouseButton.LeftButton)
+        assert window._aim_point_selection_active
+        assert window.aim_point_button.text() == "ПРИЦЕЛ: НАСТРОЙКА"
+        assert (
+            window.operator_window.aim_point_button.text()
+            == "ПРИЦЕЛЬНАЯ ТОЧКА — ОЖИДАНИЕ КЛИКА"
+        )
+
+        QTest.mouseClick(
+            window.operator_window.aim_point_button, Qt.MouseButton.LeftButton
+        )
+        assert not window._aim_point_selection_active
+
+        QTest.mouseClick(
+            window.operator_window.aim_point_button, Qt.MouseButton.LeftButton
+        )
+        assert window._aim_point_selection_active
+        QTest.mouseClick(window.aim_point_button, Qt.MouseButton.LeftButton)
+        assert not window._aim_point_selection_active
+    finally:
+        window.close()
+
+
+def test_aim_point_nudge_uses_configured_step_and_keeps_mode_active(
+    qt_application: QApplication,
+) -> None:
+    defaults = load_config(
+        Path(__file__).resolve().parents[1] / "config" / "defaults" / "navmin.json"
+    )
+    initial = AimPointsConfig(
+        overview=AimPointConfig(20, 10),
+        stereo_left=AimPointConfig(None, None),
+        stereo_right=AimPointConfig(None, None),
+    )
+    window, mediator, _turret, bindings, _states = _window(
+        qt_application,
+        aim_points=initial,
+        ui_config=replace(
+            defaults.ui,
+            aim_point_step_px=7,
+            input=replace(defaults.ui.input, enabled=True),
+        ),
+    )
+    result = _result(CameraRole.OVERVIEW, 1)
+    _publish_camera(window, bindings, result)
+    try:
+        window.toggle_aim_point_selection()
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_100_000_000,
+                enabled=True,
+                aim_point_right_activated=True,
+            )
+        )
+        assert mediator.aiming.config.aim_points.overview == AimPointConfig(27, 10)
+        assert window._aim_point_selection_active
+
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_120_000_000,
+                enabled=True,
+                aim_point_up_activated=True,
+            )
+        )
+        assert mediator.aiming.config.aim_points.overview == AimPointConfig(27, 3)
+        assert window._aim_point_selection_active
+    finally:
+        window.close()
+
+
+def test_aim_point_nudge_clamps_and_materializes_only_moved_axis_from_center(
+    qt_application: QApplication,
+) -> None:
+    defaults = load_config(
+        Path(__file__).resolve().parents[1] / "config" / "defaults" / "navmin.json"
+    )
+    window, mediator, _turret, bindings, _states = _window(
+        qt_application,
+        aim_points=AimPointsConfig(
+            AimPointConfig(None, None),
+            AimPointConfig(None, None),
+            AimPointConfig(None, None),
+        ),
+        ui_config=replace(defaults.ui, aim_point_step_px=500),
+    )
+    result = _result(CameraRole.OVERVIEW, 1)
+    _publish_camera(window, bindings, result)
+    try:
+        window.toggle_aim_point_selection()
+        assert window._nudge_aim_point(1, 0)
+        assert mediator.aiming.config.aim_points.overview == AimPointConfig(99, None)
+        assert window._nudge_aim_point(0, -1)
+        assert mediator.aiming.config.aim_points.overview == AimPointConfig(99, 0)
+        assert window._nudge_aim_point(-1, 0)
+        assert mediator.aiming.config.aim_points.overview == AimPointConfig(0, 0)
+        assert window._nudge_aim_point(0, 1)
+        assert mediator.aiming.config.aim_points.overview == AimPointConfig(0, 49)
+    finally:
+        window.close()
+
+
+def test_aim_point_mode_neutralizes_manual_motion_and_is_operator_input_modal(
+    qt_application: QApplication,
+) -> None:
+    defaults = load_config(
+        Path(__file__).resolve().parents[1] / "config" / "defaults" / "navmin.json"
+    )
+    clock = _Clock(1_000_000_000)
+    window, _mediator_value, turret, bindings, _states = _window(
+        qt_application,
+        clock=clock,
+        ui_config=replace(
+            defaults.ui,
+            input=replace(defaults.ui.input, enabled=True),
+        ),
+    )
+    _publish_camera(window, bindings, _result(CameraRole.OVERVIEW, 1))
+    crosshair_calls: list[bool] = []
+    window._activate_crosshair_action = lambda: crosshair_calls.append(True)
+    try:
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_010_000_000,
+                enabled=True,
+                right=1.0,
+            )
+        )
+        assert turret.operator_motions[-1].velocity_x_deg_s > 0.0
+
+        clock.now_ns = 1_020_000_000
+        window.toggle_aim_point_selection()
+        assert turret.operator_motions[-1] == OperatorMotionSample(
+            True,
+            OperatorControlMode.TRIM,
+            0.0,
+            0.0,
+            1_020_000_000,
+        )
+
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_030_000_000,
+                enabled=True,
+                right=1.0,
+                toggle_control_mode_activated=True,
+                crosshair_action_activated=True,
+            )
+        )
+        assert window._operator_control_mode is OperatorControlMode.TRIM
+        assert crosshair_calls == []
+        assert turret.operator_motions[-1].velocity_x_deg_s == 0.0
+        assert turret.operator_motions[-1].velocity_y_deg_s == 0.0
+
+        window.toggle_aim_point_selection()
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_080_000_000,
+                enabled=True,
+                right=1.0,
+            )
+        )
+        assert turret.operator_motions[-1].velocity_x_deg_s == 0.0
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_140_000_000,
+                enabled=True,
+            )
+        )
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_200_000_000,
+                enabled=True,
+                right=1.0,
+            )
+        )
+        assert turret.operator_motions[-1].velocity_x_deg_s > 0.0
+    finally:
+        window.close()
+
+
+def test_aim_point_nudge_failure_keeps_mode_active(
+    qt_application: QApplication,
+) -> None:
+    def fail_apply(_config: AimingConfig) -> None:
+        raise OSError("save failed")
+
+    window, _mediator_value, _turret, bindings, _states = _window(
+        qt_application, apply_aiming_tuning=fail_apply
+    )
+    _publish_camera(window, bindings, _result(CameraRole.OVERVIEW, 1))
+    try:
+        window.toggle_aim_point_selection()
+        assert window._aim_point_selection_active
+        assert not window._nudge_aim_point(1, 0)
+        assert window._aim_point_selection_active
+    finally:
+        window.close()
+
 def test_right_aim_point_can_be_set_and_reset_to_unconfigured_center(
     qt_application: QApplication,
 ) -> None:

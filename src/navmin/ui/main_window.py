@@ -242,6 +242,7 @@ class MainWindow(QMainWindow):
         self._operator_control_mode = OperatorControlMode.TRIM
         self._last_operator_motion_submit_ns: int | None = None
         self._last_operator_motion_sample: OperatorMotionSample | None = None
+        self._operator_motion_resume_requires_neutral = False
         self._last_operator_joysticks: tuple[tuple[str, str], ...] = ()
         self._last_operator_joystick_backend_ok: bool | None = None
         self._persist_ui_config = persist_ui_config
@@ -501,7 +502,7 @@ class MainWindow(QMainWindow):
             on_toggle_fullscreen=self.toggle_fullscreen,
             on_exit=self.request_exit,
             on_show_imu=self.show_imu_window,
-            on_show_aim_point=self.start_aim_point_selection,
+            on_show_aim_point=self.toggle_aim_point_selection,
             on_reset_aim_point=self.reset_aim_point,
             show_stereo_right_camera=self._show_stereo_right_camera,
             on_show_stereo_right_camera_changed=self._set_show_stereo_right_camera,
@@ -691,10 +692,32 @@ class MainWindow(QMainWindow):
             self.operator_window.hide()
 
     def _set_aim_point_selection(self, active: bool) -> None:
-        self._aim_point_selection_active = bool(active)
-        self.aim_point_button.setText("ПРИЦЕЛ: КЛИК" if active else "ПРИЦЕЛ")
+        active = bool(active)
+        was_active = self._aim_point_selection_active
+        self._aim_point_selection_active = active
+        self.aim_point_button.setText(
+            "ПРИЦЕЛ: НАСТРОЙКА" if active else "ПРИЦЕЛ"
+        )
+        if active and not was_active:
+            self._operator_motion_resume_requires_neutral = True
+            self._submit_aim_point_neutral_motion()
         if hasattr(self, "operator_window"):
             self.operator_window.set_aim_point_selection_state(active)
+
+    def _submit_aim_point_neutral_motion(self) -> None:
+        if not self._ui_config.input.enabled:
+            return
+        timestamp_ns = self._clock_ns()
+        sample = OperatorMotionSample(
+            enabled=True,
+            mode=self._operator_control_mode,
+            velocity_x_deg_s=0.0,
+            velocity_y_deg_s=0.0,
+            timestamp_ns=timestamp_ns,
+        )
+        self._mediator.submit_operator_motion(sample)
+        self._last_operator_motion_sample = sample
+        self._last_operator_motion_submit_ns = timestamp_ns
 
     def _set_vt11_ui_config(self, config: Vt11UiConfig) -> None:
         if not isinstance(config, Vt11UiConfig):
@@ -1273,6 +1296,63 @@ class MainWindow(QMainWindow):
             )
         self.refresh_presentation()
 
+    def _nudge_aim_point(self, dx_steps: int, dy_steps: int) -> bool:
+        if not self._aim_point_selection_active:
+            return False
+        if isinstance(dx_steps, bool) or not isinstance(dx_steps, int):
+            raise TypeError("dx_steps must be an integer")
+        if isinstance(dy_steps, bool) or not isinstance(dy_steps, int):
+            raise TypeError("dy_steps must be an integer")
+        if dx_steps == 0 and dy_steps == 0:
+            return False
+        displayed_result = self.main_view.displayed_result
+        if displayed_result is None:
+            return False
+        camera = displayed_result.frame.camera
+        if camera is not self._mediator.main_camera or camera not in _DISPLAY_CAMERA_ORDER:
+            return False
+        height, width = displayed_result.frame.image.shape[:2]
+        current = self._aim_point_config(camera)
+        displayed_x, displayed_y = self._mediator.aiming.aim_point(
+            camera, displayed_result.frame
+        )
+        step_px = self._ui_config.aim_point_step_px
+        x_value = current.x_px
+        y_value = current.y_px
+        if dx_steps:
+            x_value = min(
+                max(round(displayed_x + dx_steps * step_px), 0),
+                width - 1,
+            )
+        if dy_steps:
+            y_value = min(
+                max(round(displayed_y + dy_steps * step_px), 0),
+                height - 1,
+            )
+        point = AimPointConfig(x_px=x_value, y_px=y_value)
+        config = self._aiming_config_with_point(camera, point)
+        try:
+            self._apply_aiming_config(config)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            LOGGER.exception("Aim-point nudge failed camera=%s", camera.value)
+            return False
+        self._refresh_aim_point()
+        return True
+
+    def _aiming_config_with_point(
+        self, camera: CameraRole, point: AimPointConfig
+    ) -> AimingConfig:
+        points = self._aiming_config.aim_points
+        if camera is CameraRole.OVERVIEW:
+            points = replace(points, overview=point)
+        elif camera is CameraRole.STEREO_LEFT:
+            points = replace(points, stereo_left=point)
+        elif camera is CameraRole.STEREO_RIGHT:
+            points = replace(points, stereo_right=point)
+        else:
+            raise ValueError(f"unsupported aiming camera: {camera.value}")
+        return replace(self._aiming_config, aim_points=points)
+
     def _apply_aim_point_click(
         self,
         displayed_result: VisionResult,
@@ -1286,14 +1366,7 @@ class MainWindow(QMainWindow):
         x_value = min(max(round(x_px), 0), width - 1)
         y_value = min(max(round(y_px), 0), height - 1)
         point = AimPointConfig(x_px=x_value, y_px=y_value)
-        points = self._aiming_config.aim_points
-        if camera is CameraRole.OVERVIEW:
-            points = replace(points, overview=point)
-        elif camera is CameraRole.STEREO_LEFT:
-            points = replace(points, stereo_left=point)
-        else:
-            points = replace(points, stereo_right=point)
-        config = replace(self._aiming_config, aim_points=points)
+        config = self._aiming_config_with_point(camera, point)
         try:
             self._apply_aiming_config(config)
         except (OSError, RuntimeError, TypeError, ValueError):
@@ -1540,6 +1613,33 @@ class MainWindow(QMainWindow):
         self, snapshot: OperatorInputSnapshot
     ) -> None:
         self._observe_operator_input_devices(snapshot)
+
+        if snapshot.aim_point_toggle_activated:
+            self.toggle_aim_point_selection()
+            if not self._aim_point_selection_active:
+                # Do not let a held manual input resume motion in the same poll that
+                # exits the modal aim-point mode. A later neutral sample re-arms it.
+                self._submit_operator_motion_snapshot(snapshot, force_neutral=True)
+                return
+
+        if self._aim_point_selection_active:
+            dx_steps = int(snapshot.aim_point_right_activated) - int(
+                snapshot.aim_point_left_activated
+            )
+            dy_steps = int(snapshot.aim_point_down_activated) - int(
+                snapshot.aim_point_up_activated
+            )
+            if dx_steps or dy_steps:
+                self._nudge_aim_point(dx_steps, dy_steps)
+            self._submit_operator_motion_snapshot(snapshot, force_neutral=True)
+            return
+
+        if self._operator_motion_resume_requires_neutral:
+            if snapshot.horizontal != 0.0 or snapshot.vertical != 0.0:
+                self._submit_operator_motion_snapshot(snapshot, force_neutral=True)
+                return
+            self._operator_motion_resume_requires_neutral = False
+
         if snapshot.enabled and snapshot.toggle_control_mode_activated:
             previous_mode = self._operator_control_mode
             self._operator_control_mode = (
@@ -1564,6 +1664,14 @@ class MainWindow(QMainWindow):
                 aim_y_px=None if point is None else point[1],
             )
             self._activate_crosshair_action()
+        self._submit_operator_motion_snapshot(snapshot)
+
+    def _submit_operator_motion_snapshot(
+        self,
+        snapshot: OperatorInputSnapshot,
+        *,
+        force_neutral: bool = False,
+    ) -> None:
         config = self._ui_config.input
         if self._operator_control_mode is OperatorControlMode.FULL:
             max_x = config.full_max_speed_x_deg_s
@@ -1571,11 +1679,13 @@ class MainWindow(QMainWindow):
         else:
             max_x = config.trim_max_speed_x_deg_s
             max_y = config.trim_max_speed_y_deg_s
+        horizontal = 0.0 if force_neutral else snapshot.horizontal
+        vertical = 0.0 if force_neutral else snapshot.vertical
         sample = OperatorMotionSample(
             enabled=snapshot.enabled,
             mode=self._operator_control_mode,
-            velocity_x_deg_s=snapshot.horizontal * max_x,
-            velocity_y_deg_s=snapshot.vertical * max_y,
+            velocity_x_deg_s=horizontal * max_x,
+            velocity_y_deg_s=vertical * max_y,
             timestamp_ns=snapshot.timestamp_ns,
         )
         if self._operator_motion_submit_due(sample):
