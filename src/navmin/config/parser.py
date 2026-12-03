@@ -57,7 +57,8 @@ from .models import (
     Vt11UiConfig,
 )
 
-SUPPORTED_SCHEMA_VERSION = 10
+SUPPORTED_SCHEMA_VERSION = 11
+SCHEMA_V10 = 10
 SCHEMA_V9 = 9
 SCHEMA_V8 = 8
 SCHEMA_V7 = 7
@@ -1003,7 +1004,10 @@ def _parse_action_bindings(value: Any, path: str) -> InputActionBindingsConfig:
 
 
 def _parse_input_config(
-    value: Any, *, allow_missing_aim_point_bindings: bool = False
+    value: Any,
+    *,
+    allow_missing_aim_point_bindings: bool = False,
+    allow_missing_extended_bindings: bool = False,
 ) -> OperatorInputConfig:
     path = "ui.input"
     obj = _fields(
@@ -1038,17 +1042,30 @@ def _parse_input_config(
         "aim-point-up",
         "aim-point-down",
     }
+    extended_binding_names = {
+        "toggle-recording",
+        "toggle-motor",
+        "toggle-turret-mode",
+        "emergency-stop",
+        "prediction-horizon-decrease",
+        "prediction-horizon-increase",
+        "cycle-camera",
+    }
+    required_binding_names = base_binding_names
+    optional_binding_names: set[str] = set()
+    if allow_missing_aim_point_bindings:
+        optional_binding_names.update(aim_point_binding_names)
+    else:
+        required_binding_names |= aim_point_binding_names
+    if allow_missing_extended_bindings:
+        optional_binding_names.update(extended_binding_names)
+    else:
+        required_binding_names |= extended_binding_names
     bindings_obj = _fields(
         obj["bindings"],
         bindings_path,
-        required=(
-            base_binding_names
-            if allow_missing_aim_point_bindings
-            else base_binding_names | aim_point_binding_names
-        ),
-        optional=(
-            aim_point_binding_names if allow_missing_aim_point_bindings else set()
-        ),
+        required=required_binding_names,
+        optional=optional_binding_names,
     )
     default_bindings = InputBindingsConfig()
 
@@ -1118,6 +1135,29 @@ def _parse_input_config(
             aim_point_down=action_bindings(
                 "aim-point-down", default_bindings.aim_point_down
             ),
+            toggle_recording=action_bindings(
+                "toggle-recording", default_bindings.toggle_recording
+            ),
+            toggle_motor=action_bindings(
+                "toggle-motor", default_bindings.toggle_motor
+            ),
+            toggle_turret_mode=action_bindings(
+                "toggle-turret-mode", default_bindings.toggle_turret_mode
+            ),
+            emergency_stop=action_bindings(
+                "emergency-stop", default_bindings.emergency_stop
+            ),
+            prediction_horizon_decrease=action_bindings(
+                "prediction-horizon-decrease",
+                default_bindings.prediction_horizon_decrease,
+            ),
+            prediction_horizon_increase=action_bindings(
+                "prediction-horizon-increase",
+                default_bindings.prediction_horizon_increase,
+            ),
+            cycle_camera=action_bindings(
+                "cycle-camera", default_bindings.cycle_camera
+            ),
         ),
     )
 
@@ -1130,6 +1170,7 @@ def _parse_ui(
     allow_missing_input: bool = False,
     allow_missing_aim_point_step: bool = False,
     allow_missing_aim_point_bindings: bool = False,
+    allow_missing_extended_bindings: bool = False,
 ) -> UiConfig:
     path = "ui"
     required = {"default-camera", "show-fps", "show-stereo-right-diagnostics"}
@@ -1236,17 +1277,19 @@ def _parse_ui(
             else _parse_input_config(
                 obj["input"],
                 allow_missing_aim_point_bindings=allow_missing_aim_point_bindings,
+            allow_missing_extended_bindings=allow_missing_extended_bindings,
             )
         ),
     )
 
 
 def parse_config(data: Any) -> AppConfig:
-    """Validate JSON and return the current schema-v10 snapshot.
+    """Validate JSON and return the current schema-v11 snapshot.
 
-    Schemas v4-v9 are migrated in memory. Schema v9 adds persisted operator
+    Schemas v4-v10 are migrated in memory. Schema v9 adds persisted operator
     input preferences under ``ui.input``. Schema v10 adds the aim-point nudge
-    step and aim-point input bindings while preserving older bindings.
+    step and aim-point input bindings. Schema v11 adds operator bindings for
+    bottom-bar actions, prediction horizon changes and camera cycling.
     """
     raw = _object(data, "")
     if "schema-version" not in raw:
@@ -1297,6 +1340,7 @@ def parse_config(data: Any) -> AppConfig:
         SCHEMA_V7,
         SCHEMA_V8,
         SCHEMA_V9,
+        SCHEMA_V10,
         SUPPORTED_SCHEMA_VERSION,
     }:
         obj = _fields(
@@ -1324,7 +1368,8 @@ def parse_config(data: Any) -> AppConfig:
     legacy_v7_fields = schema_version < SCHEMA_V7
     legacy_v8_ui = schema_version < SCHEMA_V8
     legacy_v9_input = schema_version < SCHEMA_V9
-    legacy_v10_aim_point = schema_version < SUPPORTED_SCHEMA_VERSION
+    legacy_v10_aim_point = schema_version < SCHEMA_V10
+    legacy_v11_extended_input = schema_version < SUPPORTED_SCHEMA_VERSION
     return AppConfig(
         schema_version=SUPPORTED_SCHEMA_VERSION,
         vision=_parse_vision(
@@ -1345,6 +1390,7 @@ def parse_config(data: Any) -> AppConfig:
             allow_missing_input=legacy_v9_input,
             allow_missing_aim_point_step=legacy_v10_aim_point,
             allow_missing_aim_point_bindings=legacy_v10_aim_point,
+            allow_missing_extended_bindings=legacy_v11_extended_input,
         ),
     )
 
@@ -1509,12 +1555,33 @@ def _input_config_to_mapping(config: OperatorInputConfig) -> dict[str, Any]:
             "aim-point-down": _action_bindings_to_mapping(
                 config.bindings.aim_point_down
             ),
+            "toggle-recording": _action_bindings_to_mapping(
+                config.bindings.toggle_recording
+            ),
+            "toggle-motor": _action_bindings_to_mapping(
+                config.bindings.toggle_motor
+            ),
+            "toggle-turret-mode": _action_bindings_to_mapping(
+                config.bindings.toggle_turret_mode
+            ),
+            "emergency-stop": _action_bindings_to_mapping(
+                config.bindings.emergency_stop
+            ),
+            "prediction-horizon-decrease": _action_bindings_to_mapping(
+                config.bindings.prediction_horizon_decrease
+            ),
+            "prediction-horizon-increase": _action_bindings_to_mapping(
+                config.bindings.prediction_horizon_increase
+            ),
+            "cycle-camera": _action_bindings_to_mapping(
+                config.bindings.cycle_camera
+            ),
         },
     }
 
 
 def config_to_mapping(config: AppConfig) -> dict[str, Any]:
-    """Convert a typed schema-v10 snapshot to its persisted JSON structure."""
+    """Convert a typed schema-v11 snapshot to its persisted JSON structure."""
     return {
         "schema-version": SUPPORTED_SCHEMA_VERSION,
         "vision": {

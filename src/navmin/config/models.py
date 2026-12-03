@@ -344,6 +344,17 @@ class InputBindingsConfig:
     aim_point_down: InputActionBindingsConfig = InputActionBindingsConfig(
         binding_1=KeyboardKeyBindingConfig("Down")
     )
+    toggle_recording: InputActionBindingsConfig = InputActionBindingsConfig()
+    toggle_motor: InputActionBindingsConfig = InputActionBindingsConfig()
+    toggle_turret_mode: InputActionBindingsConfig = InputActionBindingsConfig()
+    emergency_stop: InputActionBindingsConfig = InputActionBindingsConfig()
+    prediction_horizon_decrease: InputActionBindingsConfig = InputActionBindingsConfig(
+        binding_1=KeyboardKeyBindingConfig("Left")
+    )
+    prediction_horizon_increase: InputActionBindingsConfig = InputActionBindingsConfig(
+        binding_1=KeyboardKeyBindingConfig("Right")
+    )
+    cycle_camera: InputActionBindingsConfig = InputActionBindingsConfig()
 
 
 @dataclass(frozen=True)
