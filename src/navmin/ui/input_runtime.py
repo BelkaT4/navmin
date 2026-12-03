@@ -71,6 +71,13 @@ _DIGITAL_ACTIONS = (
     OperatorInputAction.AIM_POINT_UP,
     OperatorInputAction.AIM_POINT_DOWN,
 )
+_PASSIVE_AIM_ACTIONS = (
+    OperatorInputAction.AIM_POINT_TOGGLE,
+    OperatorInputAction.AIM_POINT_LEFT,
+    OperatorInputAction.AIM_POINT_RIGHT,
+    OperatorInputAction.AIM_POINT_UP,
+    OperatorInputAction.AIM_POINT_DOWN,
+)
 
 
 @dataclass(frozen=True)
@@ -346,10 +353,9 @@ class OperatorInputRuntime(QObject):
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.setInterval(_POLL_INTERVAL_MS)
         self._timer.timeout.connect(self.poll_once)
-        if config.enabled:
-            self._install_event_filter()
-            if start_timer:
-                self._timer.start()
+        self._install_event_filter()
+        if start_timer:
+            self._timer.start()
 
     @property
     def latest_snapshot(self) -> OperatorInputSnapshot:
@@ -406,16 +412,20 @@ class OperatorInputRuntime(QObject):
         was_enabled = self._config.enabled
         self._config = config
         if not config.enabled and not self.capture_active:
-            self._timer.stop()
-            self._remove_event_filter()
             self._clear_transient_input()
             self._release_owned_backend()
-            self._publish(self._neutral_snapshot(enabled=False))
+            self._install_event_filter()
+            if self._auto_start_timer and not self._timer.isActive():
+                self._timer.start()
+            self.poll_once()
             return
-        if not was_enabled:
+        if config.enabled and not was_enabled:
+            # Inputs held while extended input was disabled must not become an
+            # immediate manual-motion command when it is re-enabled.
+            self._clear_transient_input()
             self._ensure_backend()
             self._install_event_filter()
-            if self._auto_start_timer:
+            if self._auto_start_timer and not self._timer.isActive():
                 self._timer.start()
         self.poll_once()
 
@@ -423,7 +433,7 @@ class OperatorInputRuntime(QObject):
         if self._closed:
             return self._latest
         if not self._config.enabled and not self.capture_active:
-            snapshot = self._neutral_snapshot(enabled=False)
+            snapshot = self._passive_aim_snapshot()
             self._publish(snapshot)
             return snapshot
 
@@ -536,11 +546,7 @@ class OperatorInputRuntime(QObject):
 
     def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
         del watched
-        if (
-            event is None
-            or self._closed
-            or (not self._config.enabled and not self.capture_active)
-        ):
+        if event is None or self._closed:
             return False
         event_type = event.type()
         if event_type is QEvent.Type.ApplicationDeactivate:
@@ -654,9 +660,9 @@ class OperatorInputRuntime(QObject):
         self._neutral_required = True
         self._clear_transient_input()
         if not self._config.enabled:
-            self._timer.stop()
-            self._remove_event_filter()
             self._release_owned_backend()
+            if self._auto_start_timer and not self._timer.isActive():
+                self._timer.start()
         callback(binding)
 
     def _joystick_input_active(
@@ -739,6 +745,38 @@ class OperatorInputRuntime(QObject):
                 return 0.0
             return 1.0 if binding.direction in state.hats[binding.hat] else 0.0
         return 0.0
+
+    def _passive_aim_snapshot(self) -> OperatorInputSnapshot:
+        digital_pressed = {
+            action: self._digital_action_pressed(action, ())
+            for action in _PASSIVE_AIM_ACTIONS
+        }
+        activated = {
+            action: digital_pressed[action] and not self._previous_digital[action]
+            for action in _PASSIVE_AIM_ACTIONS
+        }
+        self._previous_digital.update(digital_pressed)
+        return OperatorInputSnapshot(
+            timestamp_ns=self._clock_ns(),
+            enabled=False,
+            aim_point_toggle_pressed=digital_pressed[
+                OperatorInputAction.AIM_POINT_TOGGLE
+            ],
+            aim_point_left_pressed=digital_pressed[OperatorInputAction.AIM_POINT_LEFT],
+            aim_point_right_pressed=digital_pressed[
+                OperatorInputAction.AIM_POINT_RIGHT
+            ],
+            aim_point_up_pressed=digital_pressed[OperatorInputAction.AIM_POINT_UP],
+            aim_point_down_pressed=digital_pressed[OperatorInputAction.AIM_POINT_DOWN],
+            aim_point_toggle_activated=activated[
+                OperatorInputAction.AIM_POINT_TOGGLE
+            ],
+            aim_point_left_activated=activated[OperatorInputAction.AIM_POINT_LEFT],
+            aim_point_right_activated=activated[OperatorInputAction.AIM_POINT_RIGHT],
+            aim_point_up_activated=activated[OperatorInputAction.AIM_POINT_UP],
+            aim_point_down_activated=activated[OperatorInputAction.AIM_POINT_DOWN],
+            joystick_backend_ok=self._backend_ok,
+        )
 
     def _release_owned_backend(self) -> None:
         if not self._backend_owned:

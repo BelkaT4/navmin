@@ -4014,6 +4014,40 @@ def test_aim_point_nudge_clamps_and_materializes_only_moved_axis_from_center(
         window.close()
 
 
+
+def test_keyboard_aim_nudge_still_works_when_extended_input_is_disabled(
+    qt_application: QApplication,
+) -> None:
+    defaults = load_config(
+        Path(__file__).resolve().parents[1] / "config" / "defaults" / "navmin.json"
+    )
+    window, mediator, _turret, bindings, _states = _window(
+        qt_application,
+        aim_points=AimPointsConfig(
+            AimPointConfig(20, 10),
+            AimPointConfig(None, None),
+            AimPointConfig(None, None),
+        ),
+        ui_config=replace(
+            defaults.ui,
+            aim_point_step_px=5,
+            input=replace(defaults.ui.input, enabled=False),
+        ),
+    )
+    _publish_camera(window, bindings, _result(CameraRole.OVERVIEW, 1))
+    try:
+        window.toggle_aim_point_selection()
+        assert window._aim_point_selection_active
+        QTest.keyPress(window, Qt.Key.Key_Right)
+        snapshot = window.operator_input_runtime.poll_once()
+        assert snapshot.enabled is False
+        assert snapshot.aim_point_right_activated is True
+        assert mediator.aiming.config.aim_points.overview == AimPointConfig(25, 10)
+        QTest.keyRelease(window, Qt.Key.Key_Right)
+        window.operator_input_runtime.poll_once()
+    finally:
+        window.close()
+
 def test_aim_point_mode_neutralizes_manual_motion_and_is_operator_input_modal(
     qt_application: QApplication,
 ) -> None:

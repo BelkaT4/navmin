@@ -65,24 +65,36 @@ def _joystick_state(axis: float) -> JoystickDeviceState:
     )
 
 
-def test_disabled_runtime_is_neutral_and_does_not_poll(
+def test_disabled_runtime_keeps_keyboard_aim_actions_without_polling_joystick(
     qt_application: QApplication,
 ) -> None:
-    del qt_application
     backend = _FakeJoystickBackend()
     runtime = OperatorInputRuntime(
         config=OperatorInputConfig(enabled=False),
         joystick_backend=backend,
         start_timer=False,
     )
+    widget = _widget(qt_application)
     try:
         snapshot = runtime.poll_once()
         assert snapshot.enabled is False
         assert snapshot.horizontal == 0.0
         assert snapshot.vertical == 0.0
         assert backend.poll_count == 0
+
+        QTest.keyPress(widget, Qt.Key.Key_Left)
+        pressed = runtime.poll_once()
+        assert pressed.enabled is False
+        assert pressed.aim_point_left_pressed is True
+        assert pressed.aim_point_left_activated is True
+        assert runtime.poll_once().aim_point_left_activated is False
+        assert backend.poll_count == 0
+        QTest.keyRelease(widget, Qt.Key.Key_Left)
+        assert runtime.poll_once().aim_point_left_pressed is False
+        assert backend.poll_count == 0
     finally:
         runtime.close()
+        widget.close()
 
 
 def test_keyboard_bindings_report_current_state_and_digital_edges(
@@ -482,6 +494,67 @@ def test_joystick_failure_neutralizes_joystick_bindings_without_crashing(
     finally:
         runtime.close()
 
+
+
+def test_disabled_runtime_ignores_joystick_aim_binding(
+    qt_application: QApplication,
+) -> None:
+    del qt_application
+    backend = _FakeJoystickBackend()
+    backend.states = (_joystick_state(1.0),)
+    base = OperatorInputConfig(enabled=False, deadzone=0.0)
+    axis = JoystickAxisBindingConfig(
+        device_guid="03000000-test-guid",
+        device_name="Test Stick",
+        axis=0,
+        direction=AxisDirection.POSITIVE,
+    )
+    runtime = OperatorInputRuntime(
+        config=replace(
+            base,
+            bindings=replace(
+                base.bindings,
+                aim_point_right=InputActionBindingsConfig(binding_2=axis),
+            ),
+        ),
+        joystick_backend=backend,
+        start_timer=False,
+    )
+    try:
+        snapshot = runtime.poll_once()
+        assert snapshot.enabled is False
+        assert snapshot.aim_point_right_pressed is False
+        assert snapshot.aim_point_right_activated is False
+        assert backend.poll_count == 0
+    finally:
+        runtime.close()
+
+
+def test_reenabling_extended_input_requires_new_manual_key_press(
+    qt_application: QApplication,
+) -> None:
+    backend = _FakeJoystickBackend()
+    runtime = OperatorInputRuntime(
+        config=OperatorInputConfig(enabled=False),
+        joystick_backend=backend,
+        start_timer=False,
+    )
+    widget = _widget(qt_application)
+    try:
+        QTest.keyPress(widget, Qt.Key.Key_A)
+        assert runtime.poll_once().left == 0.0
+
+        runtime.apply_config(replace(runtime.config, enabled=True))
+        assert runtime.poll_once().left == 0.0
+
+        QTest.keyRelease(widget, Qt.Key.Key_A)
+        runtime.poll_once()
+        QTest.keyPress(widget, Qt.Key.Key_A)
+        assert runtime.poll_once().left == 1.0
+        QTest.keyRelease(widget, Qt.Key.Key_A)
+    finally:
+        runtime.close()
+        widget.close()
 
 def test_capture_accepts_keyboard_while_feature_disabled_and_escape_cancels(
     qt_application: QApplication,

@@ -985,9 +985,9 @@ class OperatorWindow(QWidget):
         enable_layout = QVBoxLayout(enable_group)
         enable_layout.addWidget(self.input_enabled_checkbox)
         note = QLabel(
-            "При выключении NavMin работает по прежнему пути управления. "
-            "Движение мыши не используется; поддерживаются клавиши, кнопки мыши "
-            "и органы управления джойстика."
+            "При выключении расширенного управления ручное управление турелью "
+            "и ввод с джойстика отключены. Клавиатурные назначения пристрелки "
+            "продолжают работать."
         )
         note.setWordWrap(True)
         enable_layout.addWidget(note)
