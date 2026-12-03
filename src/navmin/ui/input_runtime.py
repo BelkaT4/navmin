@@ -54,6 +54,13 @@ class OperatorInputAction(Enum):
     AIM_POINT_RIGHT = "aim-point-right"
     AIM_POINT_UP = "aim-point-up"
     AIM_POINT_DOWN = "aim-point-down"
+    TOGGLE_RECORDING = "toggle-recording"
+    TOGGLE_MOTOR = "toggle-motor"
+    TOGGLE_TURRET_MODE = "toggle-turret-mode"
+    EMERGENCY_STOP = "emergency-stop"
+    PREDICTION_HORIZON_DECREASE = "prediction-horizon-decrease"
+    PREDICTION_HORIZON_INCREASE = "prediction-horizon-increase"
+    CYCLE_CAMERA = "cycle-camera"
 
 
 _MOVEMENT_ACTIONS = (
@@ -70,6 +77,13 @@ _DIGITAL_ACTIONS = (
     OperatorInputAction.AIM_POINT_RIGHT,
     OperatorInputAction.AIM_POINT_UP,
     OperatorInputAction.AIM_POINT_DOWN,
+    OperatorInputAction.TOGGLE_RECORDING,
+    OperatorInputAction.TOGGLE_MOTOR,
+    OperatorInputAction.TOGGLE_TURRET_MODE,
+    OperatorInputAction.EMERGENCY_STOP,
+    OperatorInputAction.PREDICTION_HORIZON_DECREASE,
+    OperatorInputAction.PREDICTION_HORIZON_INCREASE,
+    OperatorInputAction.CYCLE_CAMERA,
 )
 _PASSIVE_AIM_ACTIONS = (
     OperatorInputAction.AIM_POINT_TOGGLE,
@@ -115,6 +129,20 @@ class OperatorInputSnapshot:
     aim_point_right_activated: bool = False
     aim_point_up_activated: bool = False
     aim_point_down_activated: bool = False
+    toggle_recording_pressed: bool = False
+    toggle_motor_pressed: bool = False
+    toggle_turret_mode_pressed: bool = False
+    emergency_stop_pressed: bool = False
+    prediction_horizon_decrease_pressed: bool = False
+    prediction_horizon_increase_pressed: bool = False
+    cycle_camera_pressed: bool = False
+    toggle_recording_activated: bool = False
+    toggle_motor_activated: bool = False
+    toggle_turret_mode_activated: bool = False
+    emergency_stop_activated: bool = False
+    prediction_horizon_decrease_activated: bool = False
+    prediction_horizon_increase_activated: bool = False
+    cycle_camera_activated: bool = False
     connected_joysticks: tuple[tuple[str, str], ...] = ()
     joystick_backend_ok: bool = True
 
@@ -528,6 +556,36 @@ class OperatorInputRuntime(QObject):
             aim_point_right_activated=activated[OperatorInputAction.AIM_POINT_RIGHT],
             aim_point_up_activated=activated[OperatorInputAction.AIM_POINT_UP],
             aim_point_down_activated=activated[OperatorInputAction.AIM_POINT_DOWN],
+            toggle_recording_pressed=digital_pressed[
+                OperatorInputAction.TOGGLE_RECORDING
+            ],
+            toggle_motor_pressed=digital_pressed[OperatorInputAction.TOGGLE_MOTOR],
+            toggle_turret_mode_pressed=digital_pressed[
+                OperatorInputAction.TOGGLE_TURRET_MODE
+            ],
+            emergency_stop_pressed=digital_pressed[OperatorInputAction.EMERGENCY_STOP],
+            prediction_horizon_decrease_pressed=digital_pressed[
+                OperatorInputAction.PREDICTION_HORIZON_DECREASE
+            ],
+            prediction_horizon_increase_pressed=digital_pressed[
+                OperatorInputAction.PREDICTION_HORIZON_INCREASE
+            ],
+            cycle_camera_pressed=digital_pressed[OperatorInputAction.CYCLE_CAMERA],
+            toggle_recording_activated=activated[
+                OperatorInputAction.TOGGLE_RECORDING
+            ],
+            toggle_motor_activated=activated[OperatorInputAction.TOGGLE_MOTOR],
+            toggle_turret_mode_activated=activated[
+                OperatorInputAction.TOGGLE_TURRET_MODE
+            ],
+            emergency_stop_activated=activated[OperatorInputAction.EMERGENCY_STOP],
+            prediction_horizon_decrease_activated=activated[
+                OperatorInputAction.PREDICTION_HORIZON_DECREASE
+            ],
+            prediction_horizon_increase_activated=activated[
+                OperatorInputAction.PREDICTION_HORIZON_INCREASE
+            ],
+            cycle_camera_activated=activated[OperatorInputAction.CYCLE_CAMERA],
             connected_joysticks=connected_joysticks,
             joystick_backend_ok=self._backend_ok,
         )
@@ -696,6 +754,17 @@ class OperatorInputRuntime(QObject):
             OperatorInputAction.AIM_POINT_RIGHT: bindings.aim_point_right,
             OperatorInputAction.AIM_POINT_UP: bindings.aim_point_up,
             OperatorInputAction.AIM_POINT_DOWN: bindings.aim_point_down,
+            OperatorInputAction.TOGGLE_RECORDING: bindings.toggle_recording,
+            OperatorInputAction.TOGGLE_MOTOR: bindings.toggle_motor,
+            OperatorInputAction.TOGGLE_TURRET_MODE: bindings.toggle_turret_mode,
+            OperatorInputAction.EMERGENCY_STOP: bindings.emergency_stop,
+            OperatorInputAction.PREDICTION_HORIZON_DECREASE: (
+                bindings.prediction_horizon_decrease
+            ),
+            OperatorInputAction.PREDICTION_HORIZON_INCREASE: (
+                bindings.prediction_horizon_increase
+            ),
+            OperatorInputAction.CYCLE_CAMERA: bindings.cycle_camera,
         }[action]
 
     def _action_value(

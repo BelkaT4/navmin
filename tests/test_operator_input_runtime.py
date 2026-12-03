@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QKeySequence
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QWidget
 
@@ -175,6 +176,123 @@ def test_aim_point_keyboard_actions_use_default_arrow_bindings_and_edges(
     finally:
         runtime.close()
         widget.close()
+
+
+def test_prediction_horizon_defaults_share_left_right_arrows_with_aim_point(
+    qt_application: QApplication,
+) -> None:
+    backend = _FakeJoystickBackend()
+    runtime = OperatorInputRuntime(
+        config=OperatorInputConfig(enabled=True),
+        joystick_backend=backend,
+        start_timer=False,
+    )
+    widget = _widget(qt_application)
+    try:
+        QTest.keyPress(widget, Qt.Key.Key_Left)
+        left = runtime.poll_once()
+        assert left.aim_point_left_activated is True
+        assert left.prediction_horizon_decrease_activated is True
+        assert runtime.poll_once().prediction_horizon_decrease_activated is False
+        QTest.keyRelease(widget, Qt.Key.Key_Left)
+        runtime.poll_once()
+
+        QTest.keyPress(widget, Qt.Key.Key_Right)
+        right = runtime.poll_once()
+        assert right.aim_point_right_activated is True
+        assert right.prediction_horizon_increase_activated is True
+        assert runtime.poll_once().prediction_horizon_increase_activated is False
+        QTest.keyRelease(widget, Qt.Key.Key_Right)
+    finally:
+        runtime.close()
+        widget.close()
+
+
+@pytest.mark.parametrize(
+    ("binding_field", "key", "snapshot_field"),
+    [
+        ("toggle_recording", Qt.Key.Key_R, "toggle_recording_activated"),
+        ("toggle_motor", Qt.Key.Key_T, "toggle_motor_activated"),
+        ("toggle_turret_mode", Qt.Key.Key_Y, "toggle_turret_mode_activated"),
+        ("emergency_stop", Qt.Key.Key_E, "emergency_stop_activated"),
+        ("cycle_camera", Qt.Key.Key_C, "cycle_camera_activated"),
+    ],
+)
+def test_extended_digital_actions_activate_once_per_keyboard_press(
+    qt_application: QApplication,
+    binding_field: str,
+    key: Qt.Key,
+    snapshot_field: str,
+) -> None:
+    backend = _FakeJoystickBackend()
+    base = OperatorInputConfig(enabled=True)
+    key_name = QKeySequence(key).toString()
+    config = replace(
+        base,
+        bindings=replace(
+            base.bindings,
+            **{
+                binding_field: InputActionBindingsConfig(
+                    binding_1=KeyboardKeyBindingConfig(key_name)
+                )
+            },
+        ),
+    )
+    runtime = OperatorInputRuntime(
+        config=config,
+        joystick_backend=backend,
+        start_timer=False,
+    )
+    widget = _widget(qt_application)
+    try:
+        QTest.keyPress(widget, key)
+        assert getattr(runtime.poll_once(), snapshot_field) is True
+        assert getattr(runtime.poll_once(), snapshot_field) is False
+        QTest.keyRelease(widget, key)
+        runtime.poll_once()
+        QTest.keyPress(widget, key)
+        assert getattr(runtime.poll_once(), snapshot_field) is True
+        QTest.keyRelease(widget, key)
+    finally:
+        runtime.close()
+        widget.close()
+
+
+def test_extended_joystick_action_requires_release_before_reactivation(
+    qt_application: QApplication,
+) -> None:
+    del qt_application
+    backend = _FakeJoystickBackend()
+    base = OperatorInputConfig(enabled=True, deadzone=0.0)
+    axis = JoystickAxisBindingConfig(
+        device_guid="03000000-test-guid",
+        device_name="Test Stick",
+        axis=0,
+        direction=AxisDirection.POSITIVE,
+    )
+    runtime = OperatorInputRuntime(
+        config=replace(
+            base,
+            bindings=replace(
+                base.bindings,
+                cycle_camera=InputActionBindingsConfig(binding_2=axis),
+            ),
+        ),
+        joystick_backend=backend,
+        start_timer=False,
+    )
+    try:
+        backend.states = (_joystick_state(0.65),)
+        assert runtime.poll_once().cycle_camera_activated is True
+        assert runtime.poll_once().cycle_camera_activated is False
+        backend.states = (_joystick_state(0.50),)
+        assert runtime.poll_once().cycle_camera_activated is False
+        backend.states = (_joystick_state(0.39),)
+        assert runtime.poll_once().cycle_camera_pressed is False
+        backend.states = (_joystick_state(0.61),)
+        assert runtime.poll_once().cycle_camera_activated is True
+    finally:
+        runtime.close()
 
 
 def test_aim_point_second_binding_accepts_joystick_button_without_repeating(
