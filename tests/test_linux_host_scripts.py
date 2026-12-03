@@ -112,7 +112,16 @@ def save(values):
 
 
 values = load()
-args = sys.argv[1:]
+original_args = sys.argv[1:]
+log_path = os.environ.get("FAKE_NM_LOG")
+if log_path:
+    with Path(log_path).open("a", encoding="utf-8") as stream:
+        stream.write(" ".join(original_args) + "\\n")
+args = original_args
+if args[:1] == ["--wait"]:
+    if len(args) < 3 or not args[1].isdigit():
+        raise SystemExit(2)
+    args = args[2:]
 profile = values["profile"]
 target = values["target"]
 previous = values["previous"]
@@ -151,11 +160,15 @@ if args[:4] == ["-g", "IP4.ADDRESS", "device", "show"]:
     raise SystemExit(0)
 
 if args[:3] == ["connection", "up", "uuid"]:
+    if os.environ.get("FAKE_NM_FAIL_UP_UUID") == args[3]:
+        raise SystemExit(10)
     values["active"] = args[3]
     save(values)
     raise SystemExit(0)
 
 if args[:3] == ["connection", "down", "uuid"]:
+    if os.environ.get("FAKE_NM_FAIL_DOWN_UUID") == args[3]:
+        raise SystemExit(10)
     if values.get("active") == args[3]:
         values["active"] = ""
     save(values)
@@ -186,6 +199,7 @@ raise SystemExit(99)
         {
             "PATH": f"{bin_dir}:{env['PATH']}",
             "FAKE_NM_STATE": str(nm_state),
+            "FAKE_NM_LOG": str(tmp_path / "nmcli.log"),
             "NAVMIN_NETWORK_STATE_FILE": str(tmp_path / "camera-network.state"),
             "NAVMIN_HOST_CONFIG": str(host_config),
         }
@@ -281,8 +295,6 @@ def test_default_host_config_is_safe_and_working_inputs_are_tracked() -> None:
         assert pattern not in ignore
 
 
-
-
 def test_camera_network_up_and_down_restore_previous_profile(tmp_path: Path) -> None:
     env, nm_state = _write_fake_nmcli(tmp_path, active="previous-uuid")
     restore_state = Path(env["NAVMIN_NETWORK_STATE_FILE"])
@@ -360,6 +372,126 @@ def test_camera_network_up_rejects_stale_restore_state(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert "stale network state" in result.stderr
     assert _read_state(nm_state)["active"] == "previous-uuid"
+
+
+def test_camera_network_down_discards_stale_state_without_overwriting_current_connection(
+    tmp_path: Path,
+) -> None:
+    env, nm_state = _write_fake_nmcli(tmp_path, active="previous-uuid")
+    restore_state = Path(env["NAVMIN_NETWORK_STATE_FILE"])
+    restore_state.write_text(
+        "interface=wlan0\ntarget_uuid=old-target\nprevious_uuid=old-previous\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        [str(LINUX_TOOLS / "camera_network_down.sh")],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _read_state(nm_state)["active"] == "previous-uuid"
+    assert not restore_state.exists()
+    assert "discarding stale restore state" in result.stdout
+
+
+def test_host_prepare_recovers_from_stale_state_and_preserves_current_for_restore(
+    tmp_path: Path,
+) -> None:
+    env, nm_state = _write_fake_nmcli(tmp_path, active="previous-uuid")
+    env["NAVMIN_CAMERA_NETWORK_REQUIRED"] = "1"
+    restore_state = Path(env["NAVMIN_NETWORK_STATE_FILE"])
+    restore_state.write_text(
+        "interface=wlan0\ntarget_uuid=old-target\nprevious_uuid=old-previous\n",
+        encoding="utf-8",
+    )
+
+    prepare = subprocess.run(
+        [str(LINUX_TOOLS / "host_prepare.sh")],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert prepare.returncode == 0, prepare.stderr
+    assert _read_state(nm_state)["active"] == "target-uuid"
+    assert _read_state(restore_state) == {
+        "interface": "wlan0",
+        "target_uuid": "target-uuid",
+        "previous_uuid": "previous-uuid",
+    }
+
+    restore = subprocess.run(
+        [str(LINUX_TOOLS / "host_restore.sh")],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert restore.returncode == 0, restore.stderr
+    assert _read_state(nm_state)["active"] == "previous-uuid"
+    assert not restore_state.exists()
+
+
+def test_camera_network_down_keeps_state_when_restore_fails(tmp_path: Path) -> None:
+    env, nm_state = _write_fake_nmcli(tmp_path, active="target-uuid")
+    env["FAKE_NM_FAIL_UP_UUID"] = "previous-uuid"
+    restore_state = Path(env["NAVMIN_NETWORK_STATE_FILE"])
+    restore_state.write_text(
+        "interface=wlan0\ntarget_uuid=target-uuid\nprevious_uuid=previous-uuid\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        [str(LINUX_TOOLS / "camera_network_down.sh")],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "within 10s" in result.stderr
+    assert _read_state(nm_state)["active"] == "target-uuid"
+    assert restore_state.is_file()
+    log = Path(env["FAKE_NM_LOG"]).read_text(encoding="utf-8")
+    assert "--wait 10 connection up uuid previous-uuid ifname wlan0" in log
+
+
+def test_camera_network_mutations_use_bounded_nmcli_wait(tmp_path: Path) -> None:
+    env, _ = _write_fake_nmcli(tmp_path, active="previous-uuid")
+
+    subprocess.run(
+        [str(LINUX_TOOLS / "camera_network_up.sh")],
+        cwd=REPO_ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    subprocess.run(
+        [str(LINUX_TOOLS / "camera_network_down.sh")],
+        cwd=REPO_ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    log = Path(env["FAKE_NM_LOG"]).read_text(encoding="utf-8")
+    assert "--wait 10 connection up uuid target-uuid ifname wlan0" in log
+    assert "--wait 10 connection up uuid previous-uuid ifname wlan0" in log
 
 
 @pytest.mark.parametrize(

@@ -45,6 +45,7 @@ PROFILE=$(navmin_host_config_get CAMERA_PROFILE_NAME "$CONFIG_FILE") || fail "CA
 [ -n "$PROFILE" ] || fail "CAMERA_PROFILE_NAME is empty in $CONFIG_FILE"
 
 command -v nmcli >/dev/null 2>&1 || fail "nmcli is not installed"
+NMCLI_WAIT_SECONDS=10
 
 TARGET_UUID=$(nmcli -g connection.uuid connection show "$PROFILE" 2>/dev/null | head -n 1 || true)
 [ -n "$TARGET_UUID" ] || fail "NetworkManager profile not found: $PROFILE; run setup_camera_network.sh first"
@@ -126,9 +127,9 @@ trap 'rollback; exit 129' HUP
 trap 'rollback; exit 130' INT
 trap 'rollback; exit 143' TERM
 
-if ! nmcli connection up uuid "$TARGET_UUID" ifname "$INTERFACE" >/dev/null; then
+if ! nmcli --wait "$NMCLI_WAIT_SECONDS" connection up uuid "$TARGET_UUID" ifname "$INTERFACE" >/dev/null; then
   rollback
-  fail "failed to activate profile '$PROFILE' on $INTERFACE"
+  fail "failed to activate profile '$PROFILE' on $INTERFACE within ${NMCLI_WAIT_SECONDS}s"
 fi
 
 if ! wait_for_target; then
