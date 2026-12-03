@@ -719,6 +719,13 @@ def test_input_settings_capture_persist_reset_and_conflict_status(
         assert window.operator_control_label.text() == "УПРАВЛЕНИЕ: ДОВОДКА"
         assert window.operator_control_label.isEnabled() is False
         for action in (
+            "toggle_recording",
+            "toggle_motor",
+            "toggle_turret_mode",
+            "emergency_stop",
+            "prediction_horizon_decrease",
+            "prediction_horizon_increase",
+            "cycle_camera",
             "aim_point_toggle",
             "aim_point_left",
             "aim_point_right",
@@ -747,6 +754,23 @@ def test_input_settings_capture_persist_reset_and_conflict_status(
             operator.input_binding_buttons[("aim_point_toggle", 1)].text()
             == "Не назначено"
         )
+        assert (
+            operator.input_binding_buttons[("prediction_horizon_decrease", 1)].text()
+            == "Клавиша Left"
+        )
+        assert (
+            operator.input_binding_buttons[("prediction_horizon_increase", 1)].text()
+            == "Клавиша Right"
+        )
+        for action in (
+            "toggle_recording",
+            "toggle_motor",
+            "toggle_turret_mode",
+            "emergency_stop",
+            "cycle_camera",
+        ):
+            assert operator.input_binding_buttons[(action, 1)].text() == "Не назначено"
+        assert operator.input_conflict_label.text() == "Конфликты назначений: нет"
 
         QTest.mouseClick(
             operator.input_binding_buttons[("left", 2)],
@@ -782,6 +806,16 @@ def test_input_settings_capture_persist_reset_and_conflict_status(
         assert "Конфликт назначений" in operator.input_conflict_label.text()
         assert "Влево [2]" in operator.input_conflict_label.text()
         assert "Вправо [2]" in operator.input_conflict_label.text()
+
+        QTest.mouseClick(
+            operator.input_binding_buttons[("cycle_camera", 1)],
+            Qt.MouseButton.LeftButton,
+        )
+        QTest.keyClick(operator, Qt.Key.Key_Left)
+        assert "Конфликт назначений" in operator.input_conflict_label.text()
+        assert "Следующая камера [1]" in operator.input_conflict_label.text()
+        assert "Пристрелка — влево [1]" in operator.input_conflict_label.text()
+        assert "Горизонт прогноза — уменьшить [1]" in operator.input_conflict_label.text()
 
         QTest.mouseClick(
             operator.input_action_reset_buttons["left"],

@@ -68,12 +68,24 @@ _INPUT_ACTIONS = (
     ("down", "Вниз"),
     ("toggle_control_mode", "Переключить Полное / Доводка"),
     ("crosshair_action", "Действие в перекрестии"),
+    ("toggle_recording", "Запись — REC / STOP"),
+    ("toggle_motor", "Мотор — ON / OFF"),
+    ("toggle_turret_mode", "Режим турели — RELATIVE / TRACKING"),
+    ("emergency_stop", "Аварийная остановка"),
+    ("prediction_horizon_decrease", "Горизонт прогноза — уменьшить"),
+    ("prediction_horizon_increase", "Горизонт прогноза — увеличить"),
+    ("cycle_camera", "Следующая камера"),
     ("aim_point_toggle", "Пристрелка — вкл./выкл."),
     ("aim_point_left", "Пристрелка — влево"),
     ("aim_point_right", "Пристрелка — вправо"),
     ("aim_point_up", "Пристрелка — вверх"),
     ("aim_point_down", "Пристрелка — вниз"),
 )
+
+_INTENTIONAL_INPUT_OVERLAPS = {
+    frozenset({"aim_point_left", "prediction_horizon_decrease"}),
+    frozenset({"aim_point_right", "prediction_horizon_increase"}),
+}
 
 _PROCESSOR_LABELS = {
     DEFAULT_VISION_PROCESSOR_CLASS: "Legacy14",
@@ -1473,19 +1485,35 @@ class OperatorWindow(QWidget):
         )
 
     def _refresh_input_conflicts(self, config: OperatorInputConfig) -> None:
-        uses: dict[InputBindingConfig, list[str]] = {}
+        uses: dict[object, list[tuple[str, str]]] = {}
         for action, title in _INPUT_ACTIONS:
             action_bindings = getattr(config.bindings, action)
             for slot in (1, 2):
                 binding = getattr(action_bindings, f"binding_{slot}")
                 if binding is not None:
-                    uses.setdefault(binding, []).append(f"{title} [{slot}]")
-        conflicts = [names for names in uses.values() if len(names) > 1]
+                    key = self._input_binding_conflict_key(binding)
+                    uses.setdefault(key, []).append((action, f"{title} [{slot}]"))
+        conflicts: list[list[str]] = []
+        for entries in uses.values():
+            if len(entries) <= 1:
+                continue
+            actions = frozenset(action for action, _name in entries)
+            if len(entries) == 2 and actions in _INTENTIONAL_INPUT_OVERLAPS:
+                continue
+            conflicts.append([name for _action, name in entries])
         if not conflicts:
             self.input_conflict_label.setText("Конфликты назначений: нет")
             return
         details = "; ".join(" = ".join(names) for names in conflicts)
         self.input_conflict_label.setText(f"Конфликт назначений: {details}")
+
+    @staticmethod
+    def _input_binding_conflict_key(binding: InputBindingConfig) -> object:
+        if isinstance(binding, KeyboardKeyBindingConfig):
+            key = binding.key.strip()
+            normalized = key.upper() if len(key) == 1 else key.casefold()
+            return (KeyboardKeyBindingConfig, normalized)
+        return binding
 
     @staticmethod
     def _format_input_binding(binding: InputBindingConfig | None) -> str:
