@@ -705,6 +705,35 @@ def test_input_settings_capture_persist_reset_and_conflict_status(
         assert "Настройки ввода" in navigation
         assert window.operator_control_label.text() == "УПРАВЛЕНИЕ: ДОВОДКА"
         assert window.operator_control_label.isEnabled() is False
+        for action in (
+            "aim_point_toggle",
+            "aim_point_left",
+            "aim_point_right",
+            "aim_point_up",
+            "aim_point_down",
+        ):
+            assert (action, 1) in operator.input_binding_buttons
+            assert (action, 2) in operator.input_binding_buttons
+        assert (
+            operator.input_binding_buttons[("aim_point_left", 1)].text()
+            == "Клавиша Left"
+        )
+        assert (
+            operator.input_binding_buttons[("aim_point_right", 1)].text()
+            == "Клавиша Right"
+        )
+        assert (
+            operator.input_binding_buttons[("aim_point_up", 1)].text()
+            == "Клавиша Up"
+        )
+        assert (
+            operator.input_binding_buttons[("aim_point_down", 1)].text()
+            == "Клавиша Down"
+        )
+        assert (
+            operator.input_binding_buttons[("aim_point_toggle", 1)].text()
+            == "Не назначено"
+        )
 
         QTest.mouseClick(
             operator.input_binding_buttons[("left", 2)],
@@ -715,6 +744,22 @@ def test_input_settings_capture_persist_reset_and_conflict_status(
             KeyboardKeyBindingConfig("Z")
         )
         assert operator.input_binding_buttons[("left", 2)].text() == "Клавиша Z"
+
+        QTest.mouseClick(
+            operator.input_binding_buttons[("aim_point_left", 2)],
+            Qt.MouseButton.LeftButton,
+        )
+        QTest.keyClick(operator, Qt.Key.Key_J)
+        assert persisted[-1].input.bindings.aim_point_left.binding_1 == (
+            KeyboardKeyBindingConfig("Left")
+        )
+        assert persisted[-1].input.bindings.aim_point_left.binding_2 == (
+            KeyboardKeyBindingConfig("J")
+        )
+        assert (
+            operator.input_binding_buttons[("aim_point_left", 2)].text()
+            == "Клавиша J"
+        )
 
         QTest.mouseClick(
             operator.input_binding_buttons[("right", 2)],
@@ -733,6 +778,15 @@ def test_input_settings_capture_persist_reset_and_conflict_status(
             KeyboardKeyBindingConfig("A")
         )
         assert persisted[-1].input.bindings.left.binding_2 is None
+
+        QTest.mouseClick(
+            operator.input_action_reset_buttons["aim_point_left"],
+            Qt.MouseButton.LeftButton,
+        )
+        assert persisted[-1].input.bindings.aim_point_left.binding_1 == (
+            KeyboardKeyBindingConfig("Left")
+        )
+        assert persisted[-1].input.bindings.aim_point_left.binding_2 is None
 
         operator.input_enabled_checkbox.setChecked(True)
         assert persisted[-1].input.enabled is True
@@ -3864,7 +3918,7 @@ def test_both_aim_point_buttons_toggle_the_same_existing_mode(
         assert window.aim_point_button.text() == "ПРИЦЕЛ: НАСТРОЙКА"
         assert (
             window.operator_window.aim_point_button.text()
-            == "ПРИЦЕЛЬНАЯ ТОЧКА — ОЖИДАНИЕ КЛИКА"
+            == "ПРИЦЕЛЬНАЯ ТОЧКА — НАСТРОЙКА"
         )
 
         QTest.mouseClick(

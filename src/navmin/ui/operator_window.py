@@ -68,6 +68,11 @@ _INPUT_ACTIONS = (
     ("down", "Вниз"),
     ("toggle_control_mode", "Переключить Полное / Доводка"),
     ("crosshair_action", "Действие в перекрестии"),
+    ("aim_point_toggle", "Пристрелка — вкл./выкл."),
+    ("aim_point_left", "Пристрелка — влево"),
+    ("aim_point_right", "Пристрелка — вправо"),
+    ("aim_point_up", "Пристрелка — вверх"),
+    ("aim_point_down", "Пристрелка — вниз"),
 )
 
 _PROCESSOR_LABELS = {
@@ -1585,7 +1590,7 @@ class OperatorWindow(QWidget):
 
     def set_aim_point_selection_state(self, active: bool) -> None:
         self.aim_point_button.setText(
-            "ПРИЦЕЛЬНАЯ ТОЧКА — ОЖИДАНИЕ КЛИКА" if active else "ПРИЦЕЛЬНАЯ ТОЧКА"
+            "ПРИЦЕЛЬНАЯ ТОЧКА — НАСТРОЙКА" if active else "ПРИЦЕЛЬНАЯ ТОЧКА"
         )
 
     def set_fullscreen_state(self, fullscreen: bool) -> None:
