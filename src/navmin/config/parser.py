@@ -1,4 +1,4 @@
-"""Strict parser and serializer for NavMin config schema v9."""
+"""Strict parser and serializer for NavMin config schema v10."""
 
 from __future__ import annotations
 
@@ -57,7 +57,8 @@ from .models import (
     Vt11UiConfig,
 )
 
-SUPPORTED_SCHEMA_VERSION = 9
+SUPPORTED_SCHEMA_VERSION = 10
+SCHEMA_V9 = 9
 SCHEMA_V8 = 8
 SCHEMA_V7 = 7
 SCHEMA_V6 = 6
@@ -1001,7 +1002,9 @@ def _parse_action_bindings(value: Any, path: str) -> InputActionBindingsConfig:
     )
 
 
-def _parse_input_config(value: Any) -> OperatorInputConfig:
+def _parse_input_config(
+    value: Any, *, allow_missing_aim_point_bindings: bool = False
+) -> OperatorInputConfig:
     path = "ui.input"
     obj = _fields(
         value,
@@ -1020,18 +1023,42 @@ def _parse_input_config(value: Any) -> OperatorInputConfig:
     if deadzone >= 1:
         _validation(f"{path}.deadzone", "must be < 1")
     bindings_path = f"{path}.bindings"
+    base_binding_names = {
+        "left",
+        "right",
+        "up",
+        "down",
+        "toggle-control-mode",
+        "crosshair-action",
+    }
+    aim_point_binding_names = {
+        "aim-point-toggle",
+        "aim-point-left",
+        "aim-point-right",
+        "aim-point-up",
+        "aim-point-down",
+    }
     bindings_obj = _fields(
         obj["bindings"],
         bindings_path,
-        required={
-            "left",
-            "right",
-            "up",
-            "down",
-            "toggle-control-mode",
-            "crosshair-action",
-        },
+        required=(
+            base_binding_names
+            if allow_missing_aim_point_bindings
+            else base_binding_names | aim_point_binding_names
+        ),
+        optional=(
+            aim_point_binding_names if allow_missing_aim_point_bindings else set()
+        ),
     )
+    default_bindings = InputBindingsConfig()
+
+    def action_bindings(
+        name: str, default: InputActionBindingsConfig
+    ) -> InputActionBindingsConfig:
+        if name not in bindings_obj:
+            return default
+        return _parse_action_bindings(bindings_obj[name], f"{bindings_path}.{name}")
+
     return OperatorInputConfig(
         enabled=_bool(obj["enabled"], f"{path}.enabled"),
         deadzone=deadzone,
@@ -1076,6 +1103,21 @@ def _parse_input_config(value: Any) -> OperatorInputConfig:
                 bindings_obj["crosshair-action"],
                 f"{bindings_path}.crosshair-action",
             ),
+            aim_point_toggle=action_bindings(
+                "aim-point-toggle", default_bindings.aim_point_toggle
+            ),
+            aim_point_left=action_bindings(
+                "aim-point-left", default_bindings.aim_point_left
+            ),
+            aim_point_right=action_bindings(
+                "aim-point-right", default_bindings.aim_point_right
+            ),
+            aim_point_up=action_bindings(
+                "aim-point-up", default_bindings.aim_point_up
+            ),
+            aim_point_down=action_bindings(
+                "aim-point-down", default_bindings.aim_point_down
+            ),
         ),
     )
 
@@ -1086,6 +1128,8 @@ def _parse_ui(
     allow_missing_show_right: bool = False,
     allow_missing_vt11: bool = False,
     allow_missing_input: bool = False,
+    allow_missing_aim_point_step: bool = False,
+    allow_missing_aim_point_bindings: bool = False,
 ) -> UiConfig:
     path = "ui"
     required = {"default-camera", "show-fps", "show-stereo-right-diagnostics"}
@@ -1102,6 +1146,10 @@ def _parse_ui(
         optional.add("input")
     else:
         required.add("input")
+    if allow_missing_aim_point_step:
+        optional.add("aim-point-step-px")
+    else:
+        required.add("aim-point-step-px")
     obj = _fields(value, path, required=required, optional=optional)
     default_camera = _enum_string(
         obj["default-camera"],
@@ -1172,21 +1220,33 @@ def _parse_ui(
                 f"{path}.show-stereo-right-camera",
             )
         ),
+        aim_point_step_px=(
+            5
+            if "aim-point-step-px" not in obj
+            else _int(
+                obj["aim-point-step-px"],
+                f"{path}.aim-point-step-px",
+                minimum=1,
+            )
+        ),
         vt11=vt11,
         input=(
             OperatorInputConfig()
             if "input" not in obj
-            else _parse_input_config(obj["input"])
+            else _parse_input_config(
+                obj["input"],
+                allow_missing_aim_point_bindings=allow_missing_aim_point_bindings,
+            )
         ),
     )
 
 
 def parse_config(data: Any) -> AppConfig:
-    """Validate JSON and return the current schema-v9 snapshot.
+    """Validate JSON and return the current schema-v10 snapshot.
 
-    Schemas v4-v8 are migrated in memory. Schema v9 adds persisted operator
-    input preferences under ``ui.input``. Migrated v8 and older configurations
-    keep the new feature disabled by default.
+    Schemas v4-v9 are migrated in memory. Schema v9 adds persisted operator
+    input preferences under ``ui.input``. Schema v10 adds the aim-point nudge
+    step and aim-point input bindings while preserving older bindings.
     """
     raw = _object(data, "")
     if "schema-version" not in raw:
@@ -1236,6 +1296,7 @@ def parse_config(data: Any) -> AppConfig:
         SCHEMA_V6,
         SCHEMA_V7,
         SCHEMA_V8,
+        SCHEMA_V9,
         SUPPORTED_SCHEMA_VERSION,
     }:
         obj = _fields(
@@ -1262,7 +1323,8 @@ def parse_config(data: Any) -> AppConfig:
 
     legacy_v7_fields = schema_version < SCHEMA_V7
     legacy_v8_ui = schema_version < SCHEMA_V8
-    legacy_v9_input = schema_version < SUPPORTED_SCHEMA_VERSION
+    legacy_v9_input = schema_version < SCHEMA_V9
+    legacy_v10_aim_point = schema_version < SUPPORTED_SCHEMA_VERSION
     return AppConfig(
         schema_version=SUPPORTED_SCHEMA_VERSION,
         vision=_parse_vision(
@@ -1281,6 +1343,8 @@ def parse_config(data: Any) -> AppConfig:
             allow_missing_show_right=legacy_v7_fields,
             allow_missing_vt11=legacy_v8_ui,
             allow_missing_input=legacy_v9_input,
+            allow_missing_aim_point_step=legacy_v10_aim_point,
+            allow_missing_aim_point_bindings=legacy_v10_aim_point,
         ),
     )
 
@@ -1430,12 +1494,27 @@ def _input_config_to_mapping(config: OperatorInputConfig) -> dict[str, Any]:
             "crosshair-action": _action_bindings_to_mapping(
                 config.bindings.crosshair_action
             ),
+            "aim-point-toggle": _action_bindings_to_mapping(
+                config.bindings.aim_point_toggle
+            ),
+            "aim-point-left": _action_bindings_to_mapping(
+                config.bindings.aim_point_left
+            ),
+            "aim-point-right": _action_bindings_to_mapping(
+                config.bindings.aim_point_right
+            ),
+            "aim-point-up": _action_bindings_to_mapping(
+                config.bindings.aim_point_up
+            ),
+            "aim-point-down": _action_bindings_to_mapping(
+                config.bindings.aim_point_down
+            ),
         },
     }
 
 
 def config_to_mapping(config: AppConfig) -> dict[str, Any]:
-    """Convert a typed schema-v9 snapshot to its persisted JSON structure."""
+    """Convert a typed schema-v10 snapshot to its persisted JSON structure."""
     return {
         "schema-version": SUPPORTED_SCHEMA_VERSION,
         "vision": {
@@ -1572,6 +1651,7 @@ def config_to_mapping(config: AppConfig) -> dict[str, Any]:
             "show-fps": config.ui.show_fps,
             "show-stereo-right-diagnostics": config.ui.show_stereo_right_diagnostics,
             "show-stereo-right-camera": config.ui.show_stereo_right_camera,
+            "aim-point-step-px": config.ui.aim_point_step_px,
             "vt11": {
                 "experimental-rev6": config.ui.vt11.experimental_rev6,
                 "low-light-blur-mode": config.ui.vt11.low_light_blur_mode,

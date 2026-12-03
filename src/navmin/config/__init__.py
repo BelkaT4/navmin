@@ -1,4 +1,4 @@
-"""Typed configuration foundation for NavMin schema v9."""
+"""Typed configuration foundation for NavMin schema v10."""
 
 from .manager import ConfigManager, save_config
 from .models import (

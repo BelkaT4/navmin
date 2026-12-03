@@ -331,6 +331,19 @@ class InputBindingsConfig:
     crosshair_action: InputActionBindingsConfig = InputActionBindingsConfig(
         binding_1=KeyboardKeyBindingConfig("Space")
     )
+    aim_point_toggle: InputActionBindingsConfig = InputActionBindingsConfig()
+    aim_point_left: InputActionBindingsConfig = InputActionBindingsConfig(
+        binding_1=KeyboardKeyBindingConfig("Left")
+    )
+    aim_point_right: InputActionBindingsConfig = InputActionBindingsConfig(
+        binding_1=KeyboardKeyBindingConfig("Right")
+    )
+    aim_point_up: InputActionBindingsConfig = InputActionBindingsConfig(
+        binding_1=KeyboardKeyBindingConfig("Up")
+    )
+    aim_point_down: InputActionBindingsConfig = InputActionBindingsConfig(
+        binding_1=KeyboardKeyBindingConfig("Down")
+    )
 
 
 @dataclass(frozen=True)
@@ -358,6 +371,7 @@ class UiConfig:
     show_fps: bool
     show_stereo_right_diagnostics: bool
     show_stereo_right_camera: bool
+    aim_point_step_px: int = 5
     vt11: Vt11UiConfig = Vt11UiConfig()
     input: OperatorInputConfig = OperatorInputConfig()
 
@@ -399,6 +413,7 @@ _DYNAMIC_EXACT_PATHS = frozenset(
         "ui.show-fps",
         "ui.show-stereo-right-diagnostics",
         "ui.show-stereo-right-camera",
+        "ui.aim-point-step-px",
         "ui.vt11.low-light-blur-mode",
         "ui.vt11.auto-select-candidate-on-first-click",
         "ui.vt11.candidate-click-tolerance-px",
