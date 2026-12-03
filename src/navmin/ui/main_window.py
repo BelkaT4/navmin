@@ -679,6 +679,17 @@ class MainWindow(QMainWindow):
         self._refresh_view_roles()
         self.refresh_presentation()
 
+    def _cycle_display_camera(self) -> None:
+        cameras = self._display_cameras()
+        if not cameras:
+            return
+        current = self._display_camera
+        try:
+            index = cameras.index(current)
+        except ValueError:
+            index = -1
+        self._select_display_camera(cameras[(index + 1) % len(cameras)])
+
     def toggle_aim_point_selection(self) -> None:
         if self._aim_point_selection_active:
             self._set_aim_point_selection(False)
@@ -964,6 +975,18 @@ class MainWindow(QMainWindow):
                 self._format_horizon_seconds(current.prediction.horizon_ms)
             )
             return
+
+    def _step_prediction_horizon(self, delta_steps: int) -> None:
+        if delta_steps == 0:
+            return
+        next_step = min(
+            self.horizon_slider.maximum(),
+            max(
+                self.horizon_slider.minimum(),
+                self.horizon_slider.value() + delta_steps,
+            ),
+        )
+        self.horizon_slider.setValue(next_step)
 
     def _set_tracking_visualization(
         self, config: TrackingVisualizationConfig
@@ -1614,6 +1637,19 @@ class MainWindow(QMainWindow):
     ) -> None:
         self._observe_operator_input_devices(snapshot)
 
+        if snapshot.enabled and snapshot.emergency_stop_activated:
+            self._operator_motion_resume_requires_neutral = True
+            self._emergency_stop()
+            return
+        if snapshot.enabled and snapshot.toggle_motor_activated:
+            self._toggle_motor()
+        if snapshot.enabled and snapshot.toggle_recording_activated:
+            self._toggle_recording()
+        if snapshot.enabled and snapshot.toggle_turret_mode_activated:
+            self._request_other_mode()
+        if snapshot.enabled and snapshot.cycle_camera_activated:
+            self._cycle_display_camera()
+
         if snapshot.aim_point_toggle_activated:
             self.toggle_aim_point_selection()
             if not self._aim_point_selection_active:
@@ -1655,6 +1691,11 @@ class MainWindow(QMainWindow):
                 new_mode=self._operator_control_mode.value,
                 reason="operator_binding",
             )
+        if snapshot.enabled:
+            horizon_delta = int(snapshot.prediction_horizon_increase_activated) - int(
+                snapshot.prediction_horizon_decrease_activated
+            )
+            self._step_prediction_horizon(horizon_delta)
         if snapshot.enabled and snapshot.crosshair_action_activated:
             point = self.main_view.aim_point
             self._emit_operator_input_event(
@@ -1721,6 +1762,8 @@ class MainWindow(QMainWindow):
         return 0
 
     def _request_other_mode(self) -> None:
+        if self._mediator.pending_control_mode is not None:
+            return
         self._abort_motion_calibration("запрошена смена режима")
         current = self._mediator.turret_state.control_mode
         requested = (

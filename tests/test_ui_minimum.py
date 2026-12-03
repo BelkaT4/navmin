@@ -244,8 +244,21 @@ class _CountingMediator(Mediator):
 
 @pytest.fixture(scope="session")
 def qt_application() -> QApplication:
-    application = QApplication.instance() or QApplication([])
-    return application
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_qt_widgets_after_test(qt_application: QApplication):
+    yield
+    for widget in list(qt_application.topLevelWidgets()):
+        try:
+            widget.close()
+            widget.deleteLater()
+        except RuntimeError:
+            # The C++ object may already have been deleted by its parent.
+            continue
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qt_application.processEvents()
 
 
 def _turret_state(
@@ -4231,6 +4244,161 @@ def test_prediction_horizon_slider_maps_seconds_to_authoritative_ms(
     assert queued[-1].prediction.horizon_ms == 0
     assert window.horizon_value_label.text() == "0.00 с"
     window.close()
+
+
+def test_prediction_horizon_bindings_step_slider_but_aim_mode_owns_arrows(
+    qt_application: QApplication,
+) -> None:
+    queued: list[TrackingControlConfig] = []
+    defaults = load_config(
+        Path(__file__).resolve().parents[1] / "config" / "defaults" / "navmin.json"
+    )
+    window, mediator, _turret, bindings, _states = _window(
+        qt_application,
+        aim_points=AimPointsConfig(
+            AimPointConfig(20, 10),
+            AimPointConfig(None, None),
+            AimPointConfig(None, None),
+        ),
+        ui_config=replace(
+            defaults.ui,
+            aim_point_step_px=5,
+            input=replace(defaults.ui.input, enabled=True),
+        ),
+        apply_tracking_control_tuning=queued.append,
+    )
+    _publish_camera(window, bindings, _result(CameraRole.OVERVIEW, 1))
+    try:
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_000_000_000,
+                enabled=True,
+                prediction_horizon_increase_activated=True,
+            )
+        )
+        assert queued[-1].prediction.horizon_ms == 50
+        assert window.horizon_slider.value() == 1
+
+        window.toggle_aim_point_selection()
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_050_000_000,
+                enabled=True,
+                aim_point_right_activated=True,
+                prediction_horizon_increase_activated=True,
+            )
+        )
+        assert mediator.aiming.config.aim_points.overview == AimPointConfig(25, 10)
+        assert window.horizon_slider.value() == 1
+        assert queued[-1].prediction.horizon_ms == 50
+    finally:
+        window.close()
+
+
+def test_extended_operator_actions_reuse_existing_main_window_handlers(
+    qt_application: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    defaults = load_config(
+        Path(__file__).resolve().parents[1] / "config" / "defaults" / "navmin.json"
+    )
+    window, _mediator_value, _turret, _bindings, _states = _window(
+        qt_application,
+        ui_config=replace(
+            defaults.ui,
+            input=replace(defaults.ui.input, enabled=True),
+        ),
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(window, "_toggle_recording", lambda: calls.append("recording"))
+    monkeypatch.setattr(window, "_toggle_motor", lambda: calls.append("motor"))
+    monkeypatch.setattr(window, "_request_other_mode", lambda: calls.append("mode"))
+    monkeypatch.setattr(window, "_emergency_stop", lambda: calls.append("emergency"))
+    try:
+        for field, expected in (
+            ("toggle_recording_activated", "recording"),
+            ("toggle_motor_activated", "motor"),
+            ("toggle_turret_mode_activated", "mode"),
+        ):
+            window._handle_operator_input_snapshot(
+                OperatorInputSnapshot(
+                    timestamp_ns=1_000_000_000 + len(calls),
+                    enabled=True,
+                    **{field: True},
+                )
+            )
+            assert calls[-1] == expected
+
+        window.toggle_aim_point_selection()
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_100_000_000,
+                enabled=True,
+                emergency_stop_activated=True,
+            )
+        )
+        assert calls[-1] == "emergency"
+
+        before = list(calls)
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=1_150_000_000,
+                enabled=False,
+                toggle_recording_activated=True,
+                toggle_motor_activated=True,
+                toggle_turret_mode_activated=True,
+                emergency_stop_activated=True,
+            )
+        )
+        assert calls == before
+    finally:
+        window.close()
+
+
+def test_cycle_camera_binding_uses_visible_camera_cycle_and_exits_aim_mode(
+    qt_application: QApplication,
+) -> None:
+    defaults = load_config(
+        Path(__file__).resolve().parents[1] / "config" / "defaults" / "navmin.json"
+    )
+    window, mediator, _turret, _bindings, _states = _window(
+        qt_application,
+        include_right=True,
+        ui_config=replace(
+            defaults.ui,
+            show_stereo_right_camera=True,
+            input=replace(defaults.ui.input, enabled=True),
+        ),
+    )
+
+    def cycle(timestamp_ns: int) -> None:
+        window._handle_operator_input_snapshot(
+            OperatorInputSnapshot(
+                timestamp_ns=timestamp_ns,
+                enabled=True,
+                cycle_camera_activated=True,
+            )
+        )
+
+    try:
+        window.toggle_aim_point_selection()
+        assert window._aim_point_selection_active
+        cycle(1_000_000_000)
+        assert mediator.main_camera is CameraRole.STEREO_LEFT
+        assert not window._aim_point_selection_active
+
+        cycle(1_050_000_000)
+        assert mediator.main_camera is CameraRole.STEREO_RIGHT
+        cycle(1_100_000_000)
+        assert mediator.main_camera is CameraRole.OVERVIEW
+
+        window._set_show_stereo_right_camera(False)
+        cycle(1_150_000_000)
+        assert mediator.main_camera is CameraRole.STEREO_LEFT
+        cycle(1_200_000_000)
+        assert mediator.main_camera is CameraRole.OVERVIEW
+    finally:
+        window.close()
 
 
 def test_operator_tracking_diagnostics_render_typed_axis_state(
