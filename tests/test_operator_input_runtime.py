@@ -637,3 +637,44 @@ def test_capture_requires_deliberate_joystick_axis_deflection(
         )
     finally:
         runtime.close()
+
+
+def test_capture_neutral_gate_ignores_unbound_resting_joystick_axes(
+    qt_application: QApplication,
+) -> None:
+    backend = _FakeJoystickBackend()
+    backend.states = (
+        replace(_joystick_state(0.0), axes=(0.0, 0.45)),
+    )
+    runtime = OperatorInputRuntime(
+        config=OperatorInputConfig(enabled=True),
+        joystick_backend=backend,
+        start_timer=False,
+    )
+    widget = _widget(qt_application)
+    try:
+        def apply_captured(binding) -> None:
+            assert binding == KeyboardKeyBindingConfig("Z")
+            runtime.apply_config(
+                replace(
+                    runtime.config,
+                    bindings=replace(
+                        runtime.config.bindings,
+                        crosshair_action=InputActionBindingsConfig(
+                            binding_1=binding
+                        ),
+                    ),
+                )
+            )
+
+        runtime.begin_capture(apply_captured)
+        QTest.keyClick(widget, Qt.Key.Key_Z)
+        assert runtime.capture_active is False
+
+        QTest.keyPress(widget, Qt.Key.Key_A)
+        snapshot = runtime.poll_once()
+        assert snapshot.left == 1.0
+        QTest.keyRelease(widget, Qt.Key.Key_A)
+    finally:
+        runtime.close()
+        widget.close()

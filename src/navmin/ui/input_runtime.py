@@ -471,7 +471,7 @@ class OperatorInputRuntime(QObject):
             return snapshot
 
         if self._neutral_required:
-            if self._joystick_input_active(joystick_states):
+            if self._bound_joystick_input_active(joystick_states):
                 snapshot = self._neutral_snapshot(
                     enabled=self._config.enabled,
                     connected_joysticks=connected_joysticks,
@@ -665,14 +665,21 @@ class OperatorInputRuntime(QObject):
                 self._timer.start()
         callback(binding)
 
-    def _joystick_input_active(
+    def _bound_joystick_input_active(
         self, states: tuple[JoystickDeviceState, ...]
     ) -> bool:
-        for state in states:
-            if any(state.buttons) or any(state.hats):
-                return True
-            if any(abs(axis) > self._config.deadzone for axis in state.axes):
-                return True
+        for action in OperatorInputAction:
+            action_bindings = self._action_bindings(action)
+            for binding in (action_bindings.binding_1, action_bindings.binding_2):
+                if isinstance(
+                    binding,
+                    (
+                        JoystickButtonBindingConfig,
+                        JoystickAxisBindingConfig,
+                        JoystickHatBindingConfig,
+                    ),
+                ) and self._binding_value(binding, states) > 0.0:
+                    return True
         return False
 
     def _action_bindings(self, action: OperatorInputAction) -> InputActionBindingsConfig:
