@@ -2,6 +2,11 @@
 
 from .camera_source import create_camera_source
 from .camera_worker import CameraWorker, build_camera_worker
+from .focus_buzzer import (
+    FocusBuzzerFeedbackSink,
+    FocusBuzzerTransport,
+    FocusBuzzerTransportConfig,
+)
 from .focus_feedback import (
     FocusFeedbackConfig,
     FocusFeedbackMode,
@@ -60,6 +65,9 @@ __all__ = [
     "CorrectedFrameSink",
     "DecodedFrame",
     "DecodedFrameSource",
+    "FocusBuzzerFeedbackSink",
+    "FocusBuzzerTransport",
+    "FocusBuzzerTransportConfig",
     "FocusFeedbackConfig",
     "FocusFeedbackMode",
     "FocusFeedbackRuntime",

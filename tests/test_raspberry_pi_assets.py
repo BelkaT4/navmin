@@ -9,7 +9,17 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RASPBERRY_ROOT = REPO_ROOT / "raspberry_pi"
 SENDER_PATH = RASPBERRY_ROOT / "pi_camera_rtp_sender.py"
+FOCUS_BUZZER_PATH = RASPBERRY_ROOT / "stereo_optical_focus.py"
 SYSTEMD_ROOT = RASPBERRY_ROOT / "systemd"
+
+
+def _load_focus_buzzer_module():
+    spec = importlib.util.spec_from_file_location("navmin_pi_focus_buzzer", FOCUS_BUZZER_PATH)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _load_sender_module():
@@ -195,3 +205,127 @@ def test_production_raspberry_camera_config_uses_sensor_rtp_pts() -> None:
         source = cameras[name]["source"]
         assert source["type"] == "rtp-jpeg"
         assert source["timestamp-mode"] == "sensor-rtp-pts"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    (
+        (b"650", 650),
+        (b"2200", 2200),
+        (b"649", None),
+        (b"2201", None),
+        (b"0", None),
+        (b"STOP", None),
+        (b"1200\n", None),
+        (b"", None),
+    ),
+)
+def test_raspberry_focus_buzzer_accepts_only_bounded_ascii_frequency(
+    payload: bytes,
+    expected: int | None,
+) -> None:
+    focus = _load_focus_buzzer_module()
+
+    assert focus._decode_frequency(payload) == expected
+
+
+@pytest.mark.parametrize(
+    ("service_name", "user"),
+    (
+        ("navmin-stereo-left-focus-buzzer.service", "pi1"),
+        ("navmin-stereo-right-focus-buzzer.service", "pi2"),
+    ),
+)
+def test_raspberry_focus_buzzer_services_match_hardware_contract(
+    service_name: str,
+    user: str,
+) -> None:
+    unit = (SYSTEMD_ROOT / service_name).read_text(encoding="utf-8")
+
+    assert f"User={user}" in unit
+    assert "SupplementaryGroups=gpio" in unit
+    assert "/opt/navmin/stereo_optical_focus.py" in unit
+    assert "--peer 192.168.137.1" in unit
+    assert "--port 8893" in unit
+    assert "--gpio 18" in unit
+    assert "--duty-percent 12" in unit
+    assert "--pulse-ms 180" in unit
+
+
+def test_raspberry_focus_buzzer_script_is_executable() -> None:
+    assert FOCUS_BUZZER_PATH.stat().st_mode & 0o111
+
+
+class _FakeLgpio:
+    TX_PWM = 7
+
+    def __init__(self, *, busy: bool = False) -> None:
+        self.busy = busy
+        self.calls: list[tuple[int, int, int, float, int]] = []
+
+    def tx_busy(self, chip: int, gpio: int, kind: int) -> bool:
+        assert kind == self.TX_PWM
+        return self.busy
+
+    def tx_pwm(
+        self,
+        chip: int,
+        gpio: int,
+        frequency_hz: int,
+        duty_percent: float,
+        *,
+        pulse_cycles: int,
+    ) -> None:
+        self.calls.append(
+            (chip, gpio, frequency_hz, duty_percent, pulse_cycles)
+        )
+
+
+def test_raspberry_focus_buzzer_executes_valid_peer_frequency_for_180_ms() -> None:
+    focus = _load_focus_buzzer_module()
+    lgpio = _FakeLgpio()
+
+    accepted = focus._handle_datagram(
+        lgpio,
+        chip=3,
+        gpio=18,
+        peer="192.168.137.1",
+        data=b"1000",
+        address=("192.168.137.1", 54321),
+        duty_percent=12.0,
+        pulse_ms=180,
+    )
+
+    assert accepted
+    assert lgpio.calls == [(3, 18, 1000, 12.0, 180)]
+
+
+@pytest.mark.parametrize(
+    ("peer", "payload", "busy"),
+    (
+        ("192.168.137.99", b"1000", False),
+        ("192.168.137.1", b"0", False),
+        ("192.168.137.1", b"1000", True),
+    ),
+)
+def test_raspberry_focus_buzzer_ignores_wrong_peer_invalid_or_busy(
+    peer: str,
+    payload: bytes,
+    busy: bool,
+) -> None:
+    focus = _load_focus_buzzer_module()
+    lgpio = _FakeLgpio(busy=busy)
+
+    accepted = focus._handle_datagram(
+        lgpio,
+        chip=3,
+        gpio=18,
+        peer="192.168.137.1",
+        data=payload,
+        address=(peer, 54321),
+        duty_percent=12.0,
+        pulse_ms=180,
+    )
+
+    assert not accepted
+    assert lgpio.calls == []

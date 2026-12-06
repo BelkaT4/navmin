@@ -177,6 +177,86 @@ sudo systemctl restart navmin-stereo-right-camera.service
 sudo systemctl --no-pager --full status navmin-stereo-right-camera.service
 ```
 
+## Пищалка ручной фокусировки Stereo Left / Right
+
+Репозиторный исполнитель:
+
+```text
+raspberry_pi/stereo_optical_focus.py
+```
+
+Рабочий путь на обеих стерео-Raspberry Pi:
+
+```text
+/opt/navmin/stereo_optical_focus.py
+```
+
+ПК считает резкость уже исправленного стереокадра и во время активной focus-сессии
+отправляет **один ASCII UDP-пакет с частотой после каждого активного кадра**.
+Маршрутизация фиксирована текущей аппаратной картой:
+
+| Camera | Raspberry Pi | UDP | GPIO |
+| --- | --- | --- | --- |
+| Stereo Left | `192.168.137.4` (`pi1`) | `8893` | BCM18 / physical pin 12 |
+| Stereo Right | `192.168.137.3` (`pi2`) | `8893` | BCM18 / physical pin 12 |
+
+Допустимая команда — только десятичная частота `650..2200` Гц. Raspberry принимает
+пакеты только от peer `192.168.137.1`. Команды `0`, `STOP` и другие строки не
+используются и игнорируются. При выключении focus-сессии ПК просто перестаёт
+посылать пакеты. Каждый принятый пакет запускает PWM примерно на `180 ms` с
+`12%` duty cycle; пока предыдущий PWM pulse занят, следующий пакет игнорируется.
+Поэтому после прекращения команд звук автоматически исчезает не позднее окончания
+текущего короткого pulse.
+
+Исполнитель требует Python-модуль `lgpio`. Перед включением service проверь:
+
+```bash
+python3 -c 'import lgpio; print(lgpio.__file__)'
+```
+
+### Установка focus buzzer на Stereo Left `.4`
+
+На ПК:
+
+```bash
+scp raspberry_pi/stereo_optical_focus.py pi1@192.168.137.4:/tmp/
+scp raspberry_pi/systemd/navmin-stereo-left-focus-buzzer.service pi1@192.168.137.4:/tmp/
+```
+
+На Raspberry `.4`:
+
+```bash
+sudo install -m 755 /tmp/stereo_optical_focus.py /opt/navmin/stereo_optical_focus.py
+sudo install -m 644 /tmp/navmin-stereo-left-focus-buzzer.service /etc/systemd/system/navmin-stereo-left-focus-buzzer.service
+sudo systemctl daemon-reload
+sudo systemctl enable navmin-stereo-left-focus-buzzer.service
+sudo systemctl restart navmin-stereo-left-focus-buzzer.service
+sudo systemctl --no-pager --full status navmin-stereo-left-focus-buzzer.service
+```
+
+### Установка focus buzzer на Stereo Right `.3`
+
+На ПК:
+
+```bash
+scp raspberry_pi/stereo_optical_focus.py pi2@192.168.137.3:/tmp/
+scp raspberry_pi/systemd/navmin-stereo-right-focus-buzzer.service pi2@192.168.137.3:/tmp/
+```
+
+На Raspberry `.3`:
+
+```bash
+sudo install -m 755 /tmp/stereo_optical_focus.py /opt/navmin/stereo_optical_focus.py
+sudo install -m 644 /tmp/navmin-stereo-right-focus-buzzer.service /etc/systemd/system/navmin-stereo-right-focus-buzzer.service
+sudo systemctl daemon-reload
+sudo systemctl enable navmin-stereo-right-focus-buzzer.service
+sudo systemctl restart navmin-stereo-right-focus-buzzer.service
+sudo systemctl --no-pager --full status navmin-stereo-right-focus-buzzer.service
+```
+
+Обе службы независимы от camera sender services: перезапуск пищалки не должен
+перезапускать RTP/JPEG поток камеры.
+
 ## Проверка и диагностика камеры
 
 На нужной Raspberry:

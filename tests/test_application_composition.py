@@ -61,6 +61,7 @@ from navmin.turret.protocol import CommandCode
 from navmin.turret.simulator import FakeStm32Endpoint, FakeTransport
 from navmin.turret.worker import TurretWorker
 from navmin.vision.camera_source import create_camera_source
+from navmin.vision.focus_buzzer import FocusBuzzerTransport
 from navmin.vision.focus_feedback import FocusFeedbackMode
 from navmin.vision.gstreamer_source import (
     GStreamerRtpJpegSource,
@@ -374,6 +375,21 @@ def test_runtime_rtsp_source_keeps_pc_side_correction(monkeypatch) -> None:
     assert calls == ["raw"]
 
 
+class _FakeFocusBuzzerTransport(FocusBuzzerTransport):
+    def __init__(self) -> None:
+        self.samples = []
+        self.closed = False
+
+    def send_sample(self, sample) -> bool:
+        if self.closed:
+            return False
+        self.samples.append(sample)
+        return True
+
+    def close(self) -> None:
+        self.closed = True
+
+
 def _injected_runtime(
     *,
     stereo_left_enabled: bool = True,
@@ -387,6 +403,7 @@ def _injected_runtime(
     default_camera: CameraRole = CameraRole.OVERVIEW,
     opencv_threads: int = 4,
     imu_runtime_factory=ImuRuntime,
+    focus_buzzer_transport_factory=None,
     camera_motion_control_roles: frozenset[CameraRole] | None = None,
 ):
     sources = {
@@ -396,6 +413,9 @@ def _injected_runtime(
     if stereo_right_enabled:
         sources[CameraRole.STEREO_RIGHT] = InMemoryFrameSource()
     endpoint = FakeStm32Endpoint()
+    focus_buzzer_transport = _FakeFocusBuzzerTransport()
+    if focus_buzzer_transport_factory is None:
+        focus_buzzer_transport_factory = lambda: focus_buzzer_transport
 
     def overview_factory(_config: CameraConfig) -> InMemoryFrameSource:
         return sources[CameraRole.OVERVIEW]
@@ -434,6 +454,7 @@ def _injected_runtime(
             stereo_right_source_factory=stereo_right_factory,
             turret_transport_factory=transport_factory,
             imu_runtime_factory=imu_runtime_factory,
+            focus_buzzer_transport_factory=focus_buzzer_transport_factory,
         ),
         camera_motion_control_roles=camera_motion_control_roles,
     )
@@ -868,6 +889,25 @@ def test_focus_feedback_runtime_observes_corrected_frames_when_detector_is_disab
     assert sample.frame_id == result.frame.frame_id
     assert sample.receive_timestamp_ns == result.frame.receive_timestamp_ns
     assert sample.best_score == pytest.approx(sample.smoothed_score)
+    assert isinstance(runtime.focus_buzzer_transport, _FakeFocusBuzzerTransport)
+    assert runtime.focus_buzzer_transport.samples == [sample]
+
+    pipeline.submit_decoded_frame(frame, receive_timestamp_ns=173_000_000)
+    second = pipeline.process_latest()
+    assert second is not None
+    assert len(runtime.focus_buzzer_transport.samples) == 2
+
+
+def test_application_shutdown_closes_focus_buzzer_without_stop_packet() -> None:
+    runtime, _sources, _endpoint = _injected_runtime(stereo_right_enabled=True)
+    transport = runtime.focus_buzzer_transport
+    assert isinstance(transport, _FakeFocusBuzzerTransport)
+
+    runtime.start()
+    runtime.shutdown()
+
+    assert transport.closed
+    assert runtime.focus_feedback_runtime.state.mode is FocusFeedbackMode.OFF
 
 
 def test_application_composition_applies_configured_opencv_thread_limit(monkeypatch) -> None:

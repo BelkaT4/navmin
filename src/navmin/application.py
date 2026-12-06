@@ -68,6 +68,10 @@ from navmin.turret.worker import TransportFactory, TurretWorker
 from navmin.ui.bridge import CameraUiBinding
 from navmin.vision.camera_source import create_camera_source
 from navmin.vision.camera_worker import CameraWorker, SourceFactory, build_camera_worker
+from navmin.vision.focus_buzzer import (
+    FocusBuzzerFeedbackSink,
+    FocusBuzzerTransport,
+)
 from navmin.vision.focus_feedback import FocusFeedbackMode, FocusFeedbackRuntime
 from navmin.vision.gstreamer_source import (
     GStreamerRtpJpegSource,
@@ -168,6 +172,9 @@ class ApplicationFactories:
     turret_transport_factory: TransportFactory | None = None
     imu_runtime_factory: Callable[..., ImuRuntime] = ImuRuntime
     recording_runtime_factory: Callable[[Path], RecordingRuntime] = RecordingRuntime
+    focus_buzzer_transport_factory: Callable[[], FocusBuzzerTransport] = (
+        FocusBuzzerTransport
+    )
 
 
 @dataclass(frozen=True)
@@ -249,6 +256,7 @@ class ApplicationRuntime:
         stereo_distance_worker: StereoDistanceWorker | None,
         stereo_diagnostics_reporter: StereoDiagnosticsReporter | None,
         focus_feedback_runtime: FocusFeedbackRuntime,
+        focus_buzzer_transport: FocusBuzzerTransport,
         imu_runtime: ImuRuntime | None,
         turret_worker: TurretWorker,
         mediator: Mediator,
@@ -288,6 +296,9 @@ class ApplicationRuntime:
         if not isinstance(focus_feedback_runtime, FocusFeedbackRuntime):
             raise TypeError("focus_feedback_runtime must be FocusFeedbackRuntime")
         self.focus_feedback_runtime = focus_feedback_runtime
+        if not isinstance(focus_buzzer_transport, FocusBuzzerTransport):
+            raise TypeError("focus_buzzer_transport must be FocusBuzzerTransport")
+        self.focus_buzzer_transport = focus_buzzer_transport
         self.imu_runtime = imu_runtime
         self.turret_worker = turret_worker
         self.mediator = mediator
@@ -919,6 +930,8 @@ class ApplicationRuntime:
                 self.stereo_diagnostics_reporter.start()
                 self._active_components.add(_STEREO_DIAGNOSTICS_COMPONENT)
         except (OSError, RuntimeError) as startup_error:
+            self.focus_feedback_runtime.set_mode(FocusFeedbackMode.OFF)
+            self.focus_buzzer_transport.close()
             failures = self._stop_active(_DEFAULT_SHUTDOWN_TIMEOUT_SECONDS)
             if failures:
                 startup_error.add_note(
@@ -954,6 +967,7 @@ class ApplicationRuntime:
 
         self.restore_motion_calibration_profile()
         self.focus_feedback_runtime.set_mode(FocusFeedbackMode.OFF)
+        self.focus_buzzer_transport.close()
 
         failures: list[ApplicationShutdownFailure] = []
         if self.recording_runtime.state is not RecordingState.IDLE:
@@ -1072,6 +1086,11 @@ def build_application_runtime(
     stereo_target_joiner = None
     stereo_distance_worker = None
     focus_feedback_runtime = FocusFeedbackRuntime()
+    focus_buzzer_transport = selected_factories.focus_buzzer_transport_factory()
+    focus_feedback_sink = FocusBuzzerFeedbackSink(
+        focus_feedback_runtime,
+        focus_buzzer_transport,
+    )
     stereo_pairing_sink = None
     if (
         config.vision.cameras.stereo_left.enabled
@@ -1099,7 +1118,7 @@ def build_application_runtime(
         )
     stereo_frame_sink = _CorrectedFrameSinkFanout(
         stereo_pairing_sink,
-        focus_feedback_runtime,
+        focus_feedback_sink,
     )
 
     overview_worker = build_camera_worker(
@@ -1265,6 +1284,7 @@ def build_application_runtime(
         stereo_distance_worker=stereo_distance_worker,
         stereo_diagnostics_reporter=stereo_diagnostics_reporter,
         focus_feedback_runtime=focus_feedback_runtime,
+        focus_buzzer_transport=focus_buzzer_transport,
         imu_runtime=imu_runtime,
         turret_worker=turret_worker,
         mediator=mediator,
