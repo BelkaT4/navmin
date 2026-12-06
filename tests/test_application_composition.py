@@ -61,6 +61,7 @@ from navmin.turret.protocol import CommandCode
 from navmin.turret.simulator import FakeStm32Endpoint, FakeTransport
 from navmin.turret.worker import TurretWorker
 from navmin.vision.camera_source import create_camera_source
+from navmin.vision.focus_feedback import FocusFeedbackMode
 from navmin.vision.gstreamer_source import (
     GStreamerRtpJpegSource,
     GStreamerRtspSource,
@@ -838,6 +839,35 @@ def test_processing_scope_never_overrides_camera_processing_disabled() -> None:
     assert runtime.overview_worker.pipeline._processing_enabled
     assert runtime.stereo_left_worker.pipeline._processing_enabled
     assert not runtime.stereo_right_worker.pipeline._processing_enabled
+
+
+
+def test_focus_feedback_runtime_observes_corrected_frames_when_detector_is_disabled() -> None:
+    runtime, _sources, _endpoint = _injected_runtime(
+        stereo_right_enabled=True,
+        stereo_left_processing_enabled=False,
+        stereo_right_processing_enabled=False,
+        processing_scope=ProcessingScope.MAIN_ONLY,
+    )
+    runtime.focus_feedback_runtime.set_mode(FocusFeedbackMode.LEFT)
+    pipeline = runtime.stereo_left_worker.pipeline
+    pipeline.start()
+    y, x = np.indices((HEIGHT, WIDTH))
+    gray = (((x // 2) + (y // 2)) % 2 * 255).astype(np.uint8)
+    frame = np.repeat(gray[:, :, None], 3, axis=2)
+
+    pipeline.submit_decoded_frame(frame, receive_timestamp_ns=123_000_000)
+    result = pipeline.process_latest()
+
+    assert result is not None
+    assert not pipeline._processing_enabled
+    sample = runtime.focus_feedback_runtime.state.latest_sample
+    assert sample is not None
+    assert sample.camera is CameraRole.STEREO_LEFT
+    assert sample.generation == pipeline.generation
+    assert sample.frame_id == result.frame.frame_id
+    assert sample.receive_timestamp_ns == result.frame.receive_timestamp_ns
+    assert sample.best_score == pytest.approx(sample.smoothed_score)
 
 
 def test_application_composition_applies_configured_opencv_thread_limit(monkeypatch) -> None:

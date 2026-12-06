@@ -31,7 +31,9 @@ from navmin.config.models import (
 )
 from navmin.contracts import (
     CameraRole,
+    CameraSessionStarted,
     ConfigUpdate,
+    FramePacket,
     TurretState,
 )
 from navmin.core import DistanceMeasurementMode, Mediator
@@ -66,6 +68,7 @@ from navmin.turret.worker import TransportFactory, TurretWorker
 from navmin.ui.bridge import CameraUiBinding
 from navmin.vision.camera_source import create_camera_source
 from navmin.vision.camera_worker import CameraWorker, SourceFactory, build_camera_worker
+from navmin.vision.focus_feedback import FocusFeedbackMode, FocusFeedbackRuntime
 from navmin.vision.gstreamer_source import (
     GStreamerRtpJpegSource,
     GStreamerRtspSource,
@@ -73,6 +76,7 @@ from navmin.vision.gstreamer_source import (
 )
 from navmin.vision.opencv_runtime import configure_opencv_threads
 from navmin.vision.pipeline import (
+    CorrectedFrameSink,
     build_precorrected_working_frame_corrector,
     overview_corrector,
     stereo_left_corrector,
@@ -137,6 +141,21 @@ def _runtime_camera_corrector(
             raise ValueError("Stereo calibration is required")
         return stereo_right_corrector(stereo_calibration)
     raise ValueError(f"unsupported camera role: {camera.value}")
+
+
+class _CorrectedFrameSinkFanout:
+    """Forward corrected-frame boundaries to multiple cheap synchronous sinks."""
+
+    def __init__(self, *sinks: CorrectedFrameSink | None) -> None:
+        self._sinks = tuple(sink for sink in sinks if sink is not None)
+
+    def on_camera_session_started(self, session: CameraSessionStarted) -> None:
+        for sink in self._sinks:
+            sink.on_camera_session_started(session)
+
+    def on_corrected_frame(self, frame: FramePacket) -> None:
+        for sink in self._sinks:
+            sink.on_corrected_frame(frame)
 
 
 @dataclass(frozen=True)
@@ -229,6 +248,7 @@ class ApplicationRuntime:
         stereo_target_joiner: StereoTargetJoiner | None,
         stereo_distance_worker: StereoDistanceWorker | None,
         stereo_diagnostics_reporter: StereoDiagnosticsReporter | None,
+        focus_feedback_runtime: FocusFeedbackRuntime,
         imu_runtime: ImuRuntime | None,
         turret_worker: TurretWorker,
         mediator: Mediator,
@@ -265,6 +285,9 @@ class ApplicationRuntime:
         self.stereo_target_joiner = stereo_target_joiner
         self.stereo_distance_worker = stereo_distance_worker
         self.stereo_diagnostics_reporter = stereo_diagnostics_reporter
+        if not isinstance(focus_feedback_runtime, FocusFeedbackRuntime):
+            raise TypeError("focus_feedback_runtime must be FocusFeedbackRuntime")
+        self.focus_feedback_runtime = focus_feedback_runtime
         self.imu_runtime = imu_runtime
         self.turret_worker = turret_worker
         self.mediator = mediator
@@ -930,6 +953,7 @@ class ApplicationRuntime:
             LOGGER.error("Video latency calibration cleanup failed: %s", error)
 
         self.restore_motion_calibration_profile()
+        self.focus_feedback_runtime.set_mode(FocusFeedbackMode.OFF)
 
         failures: list[ApplicationShutdownFailure] = []
         if self.recording_runtime.state is not RecordingState.IDLE:
@@ -1047,7 +1071,8 @@ def build_application_runtime(
     stereo_timestamp_pairer = None
     stereo_target_joiner = None
     stereo_distance_worker = None
-    stereo_frame_sink = None
+    focus_feedback_runtime = FocusFeedbackRuntime()
+    stereo_pairing_sink = None
     if (
         config.vision.cameras.stereo_left.enabled
         and config.vision.cameras.stereo_right.enabled
@@ -1067,11 +1092,15 @@ def build_application_runtime(
         stereo_target_joiner = StereoTargetJoiner(
             stereo_distance_worker.submit_observation
         )
-        stereo_frame_sink = StereoPairingTargetJoinSink(
+        stereo_pairing_sink = StereoPairingTargetJoinSink(
             stereo_pairer,
             stereo_target_joiner,
             timestamp_pairer=stereo_timestamp_pairer,
         )
+    stereo_frame_sink = _CorrectedFrameSinkFanout(
+        stereo_pairing_sink,
+        focus_feedback_runtime,
+    )
 
     overview_worker = build_camera_worker(
         camera=CameraRole.OVERVIEW,
@@ -1177,7 +1206,7 @@ def build_application_runtime(
         ),
         camera_motion_control_roles=camera_motion_control_roles,
     )
-    if stereo_frame_sink is not None:
+    if stereo_pairing_sink is not None:
         def active_pairing_kind() -> StereoPairingKind | None:
             mode = mediator.distance_mode
             if mode is DistanceMeasurementMode.STEREO_EXACT:
@@ -1186,7 +1215,7 @@ def build_application_runtime(
                 return StereoPairingKind.TIMESTAMP
             return None
 
-        stereo_frame_sink.set_active_pairing_kind_provider(active_pairing_kind)
+        stereo_pairing_sink.set_active_pairing_kind_provider(active_pairing_kind)
     stereo_diagnostics_reporter = None
     if (
         stereo_right_worker is not None
@@ -1235,6 +1264,7 @@ def build_application_runtime(
         stereo_target_joiner=stereo_target_joiner,
         stereo_distance_worker=stereo_distance_worker,
         stereo_diagnostics_reporter=stereo_diagnostics_reporter,
+        focus_feedback_runtime=focus_feedback_runtime,
         imu_runtime=imu_runtime,
         turret_worker=turret_worker,
         mediator=mediator,
