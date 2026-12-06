@@ -79,6 +79,44 @@ class _FrameCorrector(Protocol):
     def correct(self, image: np.ndarray) -> np.ndarray: ...
 
 
+class _PrecorrectedFrameCorrector:
+    """Validate an already-corrected working frame without remapping pixels."""
+
+    def __init__(
+        self,
+        *,
+        image_width: int,
+        image_height: int,
+        camera_model: CameraModel,
+    ) -> None:
+        self._width = image_width
+        self._height = image_height
+        self._identity_map = True
+        self.camera_model = camera_model
+
+    def correct(self, image: np.ndarray) -> np.ndarray:
+        if not isinstance(image, np.ndarray):
+            raise WorkingFrameError("decoded frame must be numpy.ndarray")
+        if image.dtype != np.uint8:
+            raise WorkingFrameError("decoded frame must use uint8 pixels")
+        if image.ndim != 3 or image.shape[2] != 3:
+            raise WorkingFrameError(
+                f"decoded frame must be BGR HxWx3, got shape={image.shape!r}"
+            )
+        actual = (image.shape[1], image.shape[0])
+        expected = (self._width, self._height)
+        if actual != expected:
+            raise WorkingFrameError(
+                f"source resolution {actual[0]}x{actual[1]} does not match "
+                f"calibration {expected[0]}x{expected[1]}"
+            )
+        if image.flags.c_contiguous and not image.flags.writeable:
+            return image
+        corrected = np.array(image, dtype=np.uint8, order="C", copy=True)
+        corrected.flags.writeable = False
+        return corrected
+
+
 class _OpenCvMapCorrector:
     def __init__(
         self,
@@ -193,6 +231,47 @@ def stereo_right_corrector(calibration: StereoCalibration) -> _FrameCorrector:
         map_y=map_y,
         camera_model=right_model,
     )
+
+
+def build_precorrected_working_frame_corrector(
+    camera: CameraRole,
+    *,
+    overview_calibration: OverviewCalibration | None = None,
+    stereo_calibration: StereoCalibration | None = None,
+) -> _FrameCorrector:
+    """Build a no-remap corrector for Raspberry-prepared working frames.
+
+    Production RTP/JPEG Raspberry senders own lens-distortion correction and, for
+    stereo cameras, rectification.  The PC still owns the calibrated CameraModel
+    used for pixel/ray geometry and stereo-distance calculations.
+    """
+    if camera is CameraRole.OVERVIEW:
+        if overview_calibration is None:
+            raise MissingCalibrationError("Overview calibration is required")
+        return _PrecorrectedFrameCorrector(
+            image_width=overview_calibration.image_width,
+            image_height=overview_calibration.image_height,
+            camera_model=overview_camera_model(overview_calibration),
+        )
+    if camera is CameraRole.STEREO_LEFT:
+        if stereo_calibration is None:
+            raise MissingCalibrationError("Stereo calibration is required for Stereo Left")
+        left_model, _right_model = stereo_camera_models(stereo_calibration)
+        return _PrecorrectedFrameCorrector(
+            image_width=stereo_calibration.image_width,
+            image_height=stereo_calibration.image_height,
+            camera_model=left_model,
+        )
+    if camera is CameraRole.STEREO_RIGHT:
+        if stereo_calibration is None:
+            raise MissingCalibrationError("Stereo calibration is required for Stereo Right")
+        _left_model, right_model = stereo_camera_models(stereo_calibration)
+        return _PrecorrectedFrameCorrector(
+            image_width=stereo_calibration.image_width,
+            image_height=stereo_calibration.image_height,
+            camera_model=right_model,
+        )
+    raise ValueError(f"prototype checkpoint does not build a pipeline for {camera.value}")
 
 
 def build_working_frame_corrector(

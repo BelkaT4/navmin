@@ -124,8 +124,10 @@ class OperatorWindow(QWidget):
         on_capture_input_binding: Callable[[str, int], None],
         use_camera_time_for_tracking: bool,
         on_use_camera_time_for_tracking_changed: Callable[[bool], None],
+        tracking_stereo_left_nominal_hfov_deg: float | None = None,
         tracking_stereo_left_hfov_deg: float | None = None,
         on_apply_tracking_stereo_left_hfov_deg: Callable[[float], None] | None = None,
+        tracking_stereo_right_nominal_hfov_deg: float | None = None,
         tracking_stereo_right_hfov_deg: float | None = None,
         on_apply_tracking_stereo_right_hfov_deg: Callable[[float], None] | None = None,
         vision_processor_selections: Mapping[CameraRole, VisionProcessorSelection] | None = None,
@@ -155,10 +157,20 @@ class OperatorWindow(QWidget):
         self._aiming_config = aiming_config
         self._on_apply_aiming_tuning = on_apply_aiming_tuning
         self._tracking_stereo_left_hfov_deg = tracking_stereo_left_hfov_deg
+        self._tracking_stereo_left_nominal_hfov_deg = (
+            tracking_stereo_left_hfov_deg
+            if tracking_stereo_left_nominal_hfov_deg is None
+            else tracking_stereo_left_nominal_hfov_deg
+        )
         self._on_apply_tracking_stereo_left_hfov_deg = (
             on_apply_tracking_stereo_left_hfov_deg
         )
         self._tracking_stereo_right_hfov_deg = tracking_stereo_right_hfov_deg
+        self._tracking_stereo_right_nominal_hfov_deg = (
+            tracking_stereo_right_hfov_deg
+            if tracking_stereo_right_nominal_hfov_deg is None
+            else tracking_stereo_right_nominal_hfov_deg
+        )
         self._on_apply_tracking_stereo_right_hfov_deg = (
             on_apply_tracking_stereo_right_hfov_deg
         )
@@ -341,7 +353,12 @@ class OperatorWindow(QWidget):
         self.tracking_error_label.setWordWrap(True)
         self.tracking_hfov_inputs: dict[CameraRole, QDoubleSpinBox] = {}
         self.tracking_hfov_apply_buttons: dict[CameraRole, QPushButton] = {}
+        self.tracking_hfov_reset_buttons: dict[CameraRole, QPushButton] = {}
         self.tracking_hfov_status_labels: dict[CameraRole, QLabel] = {}
+        self._tracking_hfov_nominal_deg = {
+            CameraRole.STEREO_LEFT: self._tracking_stereo_left_nominal_hfov_deg,
+            CameraRole.STEREO_RIGHT: self._tracking_stereo_right_nominal_hfov_deg,
+        }
         hfov_specs = (
             (
                 CameraRole.STEREO_LEFT,
@@ -375,21 +392,26 @@ class OperatorWindow(QWidget):
             button.clicked.connect(
                 lambda _checked=False, role=camera: self._apply_tracking_hfov_tuning(role)
             )
+            reset_button = QPushButton("Сбросить к калибровочному")
+            reset_button.clicked.connect(
+                lambda _checked=False, role=camera: self._reset_tracking_hfov_tuning(role)
+            )
             available = value is not None and callback is not None
             field.setEnabled(available)
             button.setEnabled(available)
-            status = QLabel(
-                "HFOV наведения: —"
-                if value is None
-                else f"HFOV наведения: {value:.3f}°"
-            )
+            reset_button.setEnabled(available)
+            status = QLabel(self._tracking_hfov_status_text(camera, value))
             status.setWordWrap(True)
             self.tracking_hfov_inputs[camera] = field
             self.tracking_hfov_apply_buttons[camera] = button
+            self.tracking_hfov_reset_buttons[camera] = reset_button
             self.tracking_hfov_status_labels[camera] = status
         # Compatibility aliases retained for existing Left-side tests/callers.
         self.tracking_hfov_input = self.tracking_hfov_inputs[CameraRole.STEREO_LEFT]
         self.tracking_hfov_apply_button = self.tracking_hfov_apply_buttons[
+            CameraRole.STEREO_LEFT
+        ]
+        self.tracking_hfov_reset_button = self.tracking_hfov_reset_buttons[
             CameraRole.STEREO_LEFT
         ]
         self.tracking_hfov_status_label = self.tracking_hfov_status_labels[
@@ -953,7 +975,7 @@ class OperatorWindow(QWidget):
             reset_layout.addWidget(self.aim_point_reset_buttons[camera])
         layout.addWidget(reset_row)
 
-        self.control_hfov_group = QGroupBox("HFOV наведения")
+        self.control_hfov_group = QGroupBox("Поправка HFOV наведения")
         hfov_layout = QGridLayout(self.control_hfov_group)
         for row, (camera, label) in enumerate(
             (
@@ -961,18 +983,21 @@ class OperatorWindow(QWidget):
                 (CameraRole.STEREO_RIGHT, "Stereo Right"),
             )
         ):
-            base_row = row * 3
+            base_row = row * 4
             hfov_layout.addWidget(QLabel(f"HFOV {label}"), base_row, 0)
             hfov_layout.addWidget(self.tracking_hfov_inputs[camera], base_row, 1)
             hfov_layout.addWidget(
                 self.tracking_hfov_apply_buttons[camera], base_row + 1, 0, 1, 2
             )
             hfov_layout.addWidget(
-                self.tracking_hfov_status_labels[camera], base_row + 2, 0, 1, 2
+                self.tracking_hfov_reset_buttons[camera], base_row + 2, 0, 1, 2
+            )
+            hfov_layout.addWidget(
+                self.tracking_hfov_status_labels[camera], base_row + 3, 0, 1, 2
             )
         self.hfov_error_label = QLabel("")
         self.hfov_error_label.setWordWrap(True)
-        hfov_layout.addWidget(self.hfov_error_label, 6, 0, 1, 2)
+        hfov_layout.addWidget(self.hfov_error_label, 8, 0, 1, 2)
         layout.addWidget(self.control_hfov_group)
 
         layout.addWidget(self.motion_calibration_button)
@@ -1306,7 +1331,25 @@ class OperatorWindow(QWidget):
             self._tracking_stereo_right_hfov_deg = value
         self.hfov_error_label.clear()
         self.tracking_hfov_status_labels[camera].setText(
-            f"HFOV наведения применён: {value:.3f}°"
+            self._tracking_hfov_status_text(camera, value)
+        )
+
+    def _reset_tracking_hfov_tuning(self, camera: CameraRole) -> None:
+        nominal = self._tracking_hfov_nominal_deg[camera]
+        if nominal is None:
+            return
+        self.tracking_hfov_inputs[camera].setValue(nominal)
+        self._apply_tracking_hfov_tuning(camera)
+
+    def _tracking_hfov_status_text(
+        self, camera: CameraRole, effective_hfov_deg: float | None
+    ) -> str:
+        nominal = self._tracking_hfov_nominal_deg[camera]
+        if nominal is None or effective_hfov_deg is None:
+            return "Калибровочный HFOV: —\nHFOV наведения: —"
+        return (
+            f"Калибровочный HFOV: {nominal:.3f}°\n"
+            f"HFOV наведения: {effective_hfov_deg:.3f}°"
         )
 
     def _detector_changed(self, camera: CameraRole) -> None:

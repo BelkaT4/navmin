@@ -32,6 +32,7 @@ from navmin.vision.pipeline import (
     MissingCalibrationError,
     VisionPipeline,
     WorkingFrameError,
+    build_precorrected_working_frame_corrector,
     build_working_frame_corrector,
     overview_corrector,
     stereo_left_corrector,
@@ -320,6 +321,43 @@ def test_stereo_right_corrector_uses_right_calibration_side(monkeypatch) -> None
     assert captured[4:] == [(WIDTH, HEIGHT), cv2.CV_32FC1]
     _left_model, right_model = stereo_camera_models(calibration)
     assert corrector.camera_model == right_model
+
+
+@pytest.mark.parametrize(
+    "camera",
+    [CameraRole.OVERVIEW, CameraRole.STEREO_LEFT, CameraRole.STEREO_RIGHT],
+)
+def test_precorrected_working_frame_preserves_pixels_and_calibrated_model(camera) -> None:
+    overview = overview_calibration()
+    stereo = stereo_calibration()
+    corrector = build_precorrected_working_frame_corrector(
+        camera,
+        overview_calibration=overview,
+        stereo_calibration=stereo,
+    )
+    raw = source_frame(31)
+
+    fixed = corrector.correct(raw)
+
+    assert np.array_equal(fixed, raw)
+    assert fixed is not raw
+    assert not fixed.flags.writeable
+    if camera is CameraRole.OVERVIEW:
+        assert corrector.camera_model == pipeline_module.overview_camera_model(overview)
+    else:
+        left_model, right_model = stereo_camera_models(stereo)
+        expected = left_model if camera is CameraRole.STEREO_LEFT else right_model
+        assert corrector.camera_model == expected
+
+
+def test_precorrected_working_frame_still_rejects_resolution_mismatch() -> None:
+    corrector = build_precorrected_working_frame_corrector(
+        CameraRole.STEREO_LEFT,
+        stereo_calibration=stereo_calibration(),
+    )
+
+    with pytest.raises(WorkingFrameError, match="does not match calibration"):
+        corrector.correct(np.zeros((HEIGHT, WIDTH + 1, 3), dtype=np.uint8))
 
 
 def test_missing_calibration_is_explicit_and_has_no_raw_fallback() -> None:

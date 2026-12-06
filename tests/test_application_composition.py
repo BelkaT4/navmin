@@ -8,6 +8,7 @@ from time import monotonic, sleep
 import numpy as np
 import pytest
 
+import navmin.application as application_module
 from navmin.application import (
     ApplicationFactories,
     ApplicationShutdownError,
@@ -59,6 +60,7 @@ from navmin.motion_calibration import MotionProfile
 from navmin.turret.protocol import CommandCode
 from navmin.turret.simulator import FakeStm32Endpoint, FakeTransport
 from navmin.turret.worker import TurretWorker
+from navmin.vision.camera_source import create_camera_source
 from navmin.vision.gstreamer_source import (
     GStreamerRtpJpegSource,
     GStreamerRtspSource,
@@ -257,6 +259,91 @@ def _stereo_calibration() -> StereoCalibration:
             (0.0, 0.0, 0.0, 1.0),
         ),
     )
+
+
+def test_runtime_rtp_production_source_uses_precorrected_working_frame(monkeypatch) -> None:
+    sentinel = object()
+    calls: list[CameraRole] = []
+
+    def build_precorrected(camera, **_kwargs):
+        calls.append(camera)
+        return sentinel
+
+    monkeypatch.setattr(
+        application_module,
+        "build_precorrected_working_frame_corrector",
+        build_precorrected,
+    )
+    monkeypatch.setattr(
+        application_module,
+        "stereo_left_corrector",
+        lambda _calibration: pytest.fail("production RTP must not remap on the PC"),
+    )
+
+    actual = application_module._runtime_camera_corrector(
+        camera=CameraRole.STEREO_LEFT,
+        camera_config=_camera(8889),
+        source_factory=create_camera_source,
+        stereo_calibration=_stereo_calibration(),
+    )
+
+    assert actual is sentinel
+    assert calls == [CameraRole.STEREO_LEFT]
+
+
+def test_runtime_injected_rtp_source_keeps_pc_side_correction(monkeypatch) -> None:
+    sentinel = object()
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        application_module,
+        "build_precorrected_working_frame_corrector",
+        lambda *_args, **_kwargs: pytest.fail("injected source must keep PC correction"),
+    )
+    monkeypatch.setattr(
+        application_module,
+        "stereo_left_corrector",
+        lambda _calibration: calls.append("raw") or sentinel,
+    )
+
+    actual = application_module._runtime_camera_corrector(
+        camera=CameraRole.STEREO_LEFT,
+        camera_config=_camera(8889),
+        source_factory=lambda _config: InMemoryFrameSource(),
+        stereo_calibration=_stereo_calibration(),
+    )
+
+    assert actual is sentinel
+    assert calls == ["raw"]
+
+
+def test_runtime_rtsp_source_keeps_pc_side_correction(monkeypatch) -> None:
+    sentinel = object()
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        application_module,
+        "build_precorrected_working_frame_corrector",
+        lambda *_args, **_kwargs: pytest.fail("RTSP must keep PC correction"),
+    )
+    monkeypatch.setattr(
+        application_module,
+        "stereo_left_corrector",
+        lambda _calibration: calls.append("raw") or sentinel,
+    )
+
+    actual = application_module._runtime_camera_corrector(
+        camera=CameraRole.STEREO_LEFT,
+        camera_config=replace(
+            _camera(8889),
+            source=_rtsp_camera("rtsp://camera/stream").source,
+        ),
+        source_factory=create_camera_source,
+        stereo_calibration=_stereo_calibration(),
+    )
+
+    assert actual is sentinel
+    assert calls == ["raw"]
 
 
 def _injected_runtime(
@@ -716,9 +803,14 @@ def test_right_tracking_hfov_dependencies_follow_right_camera_availability() -> 
     )
 
     enabled_ui = enabled_runtime.ui_dependencies
+    assert enabled_ui.tracking_stereo_left_nominal_hfov_deg is not None
     assert enabled_ui.tracking_stereo_left_hfov_deg is not None
+    assert enabled_ui.tracking_stereo_right_nominal_hfov_deg is not None
     assert enabled_ui.tracking_stereo_right_hfov_deg is not None
     assert enabled_ui.apply_tracking_stereo_right_hfov_deg is not None
+    assert (
+        disabled_runtime.ui_dependencies.tracking_stereo_right_nominal_hfov_deg is None
+    )
     assert disabled_runtime.ui_dependencies.tracking_stereo_right_hfov_deg is None
 
 

@@ -182,8 +182,10 @@ class MainWindow(QMainWindow):
         tracking_control_config: TrackingControlConfig,
         apply_tracking_control_tuning: Callable[[TrackingControlConfig], None],
         ui_config: UiConfig | None = None,
+        tracking_stereo_left_nominal_hfov_deg: float | None = None,
         tracking_stereo_left_hfov_deg: float | None = None,
         apply_tracking_stereo_left_hfov_deg: Callable[[float], None] | None = None,
+        tracking_stereo_right_nominal_hfov_deg: float | None = None,
         tracking_stereo_right_hfov_deg: float | None = None,
         apply_tracking_stereo_right_hfov_deg: Callable[[float], None] | None = None,
         persist_ui_config: Callable[[UiConfig], None] | None = None,
@@ -514,9 +516,15 @@ class MainWindow(QMainWindow):
             on_apply_tracking_control_tuning=self._apply_tracking_control_tuning,
             aiming_config=self._aiming_config,
             on_apply_aiming_tuning=self._apply_aiming_config,
+            tracking_stereo_left_nominal_hfov_deg=(
+                tracking_stereo_left_nominal_hfov_deg
+            ),
             tracking_stereo_left_hfov_deg=tracking_stereo_left_hfov_deg,
             on_apply_tracking_stereo_left_hfov_deg=(
                 apply_tracking_stereo_left_hfov_deg
+            ),
+            tracking_stereo_right_nominal_hfov_deg=(
+                tracking_stereo_right_nominal_hfov_deg
             ),
             tracking_stereo_right_hfov_deg=tracking_stereo_right_hfov_deg,
             on_apply_tracking_stereo_right_hfov_deg=(

@@ -20,6 +20,7 @@ from navmin.config.models import (
     AimingConfig,
     AppConfig,
     PidControllerConfig,
+    RtpJpegSourceConfig,
     Stm32Config,
     TrackingControlConfig,
     TrackingVisualizationConfig,
@@ -70,6 +71,7 @@ from navmin.vision.gstreamer_source import (
     initialize_gstreamer_runtime,
 )
 from navmin.vision.pipeline import (
+    build_precorrected_working_frame_corrector,
     overview_corrector,
     stereo_left_corrector,
     stereo_right_corrector,
@@ -94,6 +96,45 @@ _STEREO_DISTANCE_COMPONENT = "Stereo Distance Worker"
 _STEREO_DIAGNOSTICS_COMPONENT = "Stereo Diagnostics Reporter"
 _TURRET_COMPONENT = "TurretWorker"
 _IMU_COMPONENT = "IMU Runtime"
+
+
+def _runtime_camera_corrector(
+    *,
+    camera: CameraRole,
+    camera_config,
+    source_factory: SourceFactory,
+    overview_calibration: OverviewCalibration | None = None,
+    stereo_calibration: StereoCalibration | None = None,
+):
+    """Select the working-frame boundary for one application camera.
+
+    The standard production RTP/JPEG source is the Raspberry contract: pixels are
+    already distortion-corrected (and stereo pixels are already rectified).  Test,
+    synthetic, playback, and other injected sources keep the established PC-side
+    OpenCV correction path.  RTSP also remains PC-corrected.
+    """
+    if (
+        source_factory is create_camera_source
+        and isinstance(camera_config.source, RtpJpegSourceConfig)
+    ):
+        return build_precorrected_working_frame_corrector(
+            camera,
+            overview_calibration=overview_calibration,
+            stereo_calibration=stereo_calibration,
+        )
+    if camera is CameraRole.OVERVIEW:
+        if overview_calibration is None:
+            raise ValueError("Overview calibration is required")
+        return overview_corrector(overview_calibration)
+    if camera is CameraRole.STEREO_LEFT:
+        if stereo_calibration is None:
+            raise ValueError("Stereo calibration is required")
+        return stereo_left_corrector(stereo_calibration)
+    if camera is CameraRole.STEREO_RIGHT:
+        if stereo_calibration is None:
+            raise ValueError("Stereo calibration is required")
+        return stereo_right_corrector(stereo_calibration)
+    raise ValueError(f"unsupported camera role: {camera.value}")
 
 
 @dataclass(frozen=True)
@@ -129,8 +170,10 @@ class UiRuntimeDependencies:
     tracking_visualization_config: TrackingVisualizationConfig
     ui_config: UiConfig
     apply_vt11_ui_config: Callable[[Vt11UiConfig], None]
+    tracking_stereo_left_nominal_hfov_deg: float | None = None
     tracking_stereo_left_hfov_deg: float | None = None
     apply_tracking_stereo_left_hfov_deg: Callable[[float], None] | None = None
+    tracking_stereo_right_nominal_hfov_deg: float | None = None
     tracking_stereo_right_hfov_deg: float | None = None
     apply_tracking_stereo_right_hfov_deg: Callable[[float], None] | None = None
     vision_processor_selections: Mapping[CameraRole, VisionProcessorSelection] | None = None
@@ -282,11 +325,17 @@ class ApplicationRuntime:
             apply_motion_limits_tuning=self.apply_motion_limits_tuning,
             tracking_control_config=tracking_control_config,
             apply_tracking_control_tuning=self.apply_tracking_control_tuning,
+            tracking_stereo_left_nominal_hfov_deg=(
+                mediator.tracking_stereo_left_nominal_hfov_deg
+            ),
             tracking_stereo_left_hfov_deg=(
                 mediator.tracking_stereo_left_hfov_deg
             ),
             apply_tracking_stereo_left_hfov_deg=(
                 mediator.set_tracking_stereo_left_hfov_deg
+            ),
+            tracking_stereo_right_nominal_hfov_deg=(
+                mediator.tracking_stereo_right_nominal_hfov_deg
             ),
             tracking_stereo_right_hfov_deg=(
                 mediator.tracking_stereo_right_hfov_deg
@@ -974,7 +1023,12 @@ def build_application_runtime(
     overview_worker = build_camera_worker(
         camera=CameraRole.OVERVIEW,
         config=config.vision.cameras.overview,
-        corrector=overview_corrector(overview_calibration),
+        corrector=_runtime_camera_corrector(
+            camera=CameraRole.OVERVIEW,
+            camera_config=config.vision.cameras.overview,
+            source_factory=selected_factories.overview_source_factory,
+            overview_calibration=overview_calibration,
+        ),
         source_factory=selected_factories.overview_source_factory,
         runtime_settings=VisionRuntimeSettings(
             low_light_blur_mode=config.ui.vt11.low_light_blur_mode
@@ -984,7 +1038,12 @@ def build_application_runtime(
     stereo_left_worker = build_camera_worker(
         camera=CameraRole.STEREO_LEFT,
         config=config.vision.cameras.stereo_left,
-        corrector=stereo_left_corrector(stereo_calibration),
+        corrector=_runtime_camera_corrector(
+            camera=CameraRole.STEREO_LEFT,
+            camera_config=config.vision.cameras.stereo_left,
+            source_factory=selected_factories.stereo_left_source_factory,
+            stereo_calibration=stereo_calibration,
+        ),
         source_factory=selected_factories.stereo_left_source_factory,
         corrected_frame_sink=stereo_frame_sink,
         runtime_settings=VisionRuntimeSettings(
@@ -997,7 +1056,12 @@ def build_application_runtime(
         stereo_right_worker = build_camera_worker(
             camera=CameraRole.STEREO_RIGHT,
             config=config.vision.cameras.stereo_right,
-            corrector=stereo_right_corrector(stereo_calibration),
+            corrector=_runtime_camera_corrector(
+                camera=CameraRole.STEREO_RIGHT,
+                camera_config=config.vision.cameras.stereo_right,
+                source_factory=selected_factories.stereo_right_source_factory,
+                stereo_calibration=stereo_calibration,
+            ),
             source_factory=selected_factories.stereo_right_source_factory,
             corrected_frame_sink=stereo_frame_sink,
             runtime_settings=VisionRuntimeSettings(

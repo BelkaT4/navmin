@@ -3192,14 +3192,15 @@ def test_control_hfov_ui_describes_immediate_relative_and_tracking_geometry(
     window, _mediator, _turret, _bindings_value, _states = _window(qt_application)
     operator = window.operator_window
 
-    assert operator.control_hfov_group.title() == "HFOV наведения"
+    assert operator.control_hfov_group.title() == "Поправка HFOV наведения"
     tooltip = operator.tracking_hfov_input.toolTip()
     assert "MOVE_RELATIVE" in tooltip
     assert "TRACKING" in tooltip
     assert "сразу после применения" in tooltip
     assert "stereo distance" in tooltip
     assert "калибровку движения" in tooltip
-    assert "HFOV наведения" in operator.tracking_hfov_status_label.text()
+    assert "Калибровочный HFOV: 6.300°" in operator.tracking_hfov_status_label.text()
+    assert "HFOV наведения: 6.300°" in operator.tracking_hfov_status_label.text()
     window.close()
 
 
@@ -3338,8 +3339,16 @@ def test_operator_tracking_hfov_uses_numeric_degrees_and_applies_runtime_overrid
     assert mediator.tracking_stereo_left_hfov_deg == pytest.approx(10.0)
     assert turret.invalidations == invalidations
     assert turret.stop_requests == stops
-    assert "10.000°" in operator.tracking_hfov_status_label.text()
+    assert "Калибровочный HFOV: 6.300°" in operator.tracking_hfov_status_label.text()
+    assert "HFOV наведения: 10.000°" in operator.tracking_hfov_status_label.text()
     assert operator.hfov_error_label.text() == ""
+
+    QTest.mouseClick(operator.tracking_hfov_reset_button, Qt.MouseButton.LeftButton)
+
+    assert mediator.tracking_stereo_left_hfov_deg == pytest.approx(6.3)
+    assert operator.tracking_hfov_input.value() == pytest.approx(6.3)
+    assert "Калибровочный HFOV: 6.300°" in operator.tracking_hfov_status_label.text()
+    assert "HFOV наведения: 6.300°" in operator.tracking_hfov_status_label.text()
     window.close()
 
 

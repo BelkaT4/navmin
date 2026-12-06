@@ -1085,8 +1085,10 @@ def test_run_loaded_application_uses_shared_runtime_ui_surface_and_shutdown() ->
         apply_motion_limits_tuning=lambda _config: None,
         tracking_control_config=inputs.config.tracking_control,
         apply_tracking_control_tuning=lambda _config: None,
+        tracking_stereo_left_nominal_hfov_deg=6.1,
         tracking_stereo_left_hfov_deg=6.3,
         apply_tracking_stereo_left_hfov_deg=lambda _value: None,
+        tracking_stereo_right_nominal_hfov_deg=6.2,
         tracking_stereo_right_hfov_deg=6.5,
         apply_tracking_stereo_right_hfov_deg=lambda _value: None,
         tracking_visualization_config=inputs.config.tracking_visualization,
@@ -1135,7 +1137,9 @@ def test_run_loaded_application_uses_shared_runtime_ui_surface_and_shutdown() ->
             kwargs["apply_tracking_control_tuning"]
             is ui_dependencies.apply_tracking_control_tuning
         )
+        assert kwargs["tracking_stereo_left_nominal_hfov_deg"] == pytest.approx(6.1)
         assert kwargs["tracking_stereo_left_hfov_deg"] == pytest.approx(6.3)
+        assert kwargs["tracking_stereo_right_nominal_hfov_deg"] == pytest.approx(6.2)
         assert kwargs["tracking_stereo_right_hfov_deg"] == pytest.approx(6.5)
         assert (
             kwargs["apply_tracking_stereo_left_hfov_deg"]
