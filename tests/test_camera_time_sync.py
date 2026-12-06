@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
@@ -55,6 +57,63 @@ def mapper_config() -> ClockMapperConfig:
         outlier_floor_ns=2_000_000,
         outlier_sigma=6.0,
     )
+
+
+def test_camera_clock_default_policy_uses_longer_bounded_fit_window() -> None:
+    tracker = CameraClockTracker(CameraRole.OVERVIEW)
+    config = tracker.mapper.config
+
+    assert config.capacity == 128
+    assert config.min_samples == 16
+    assert config.min_span_ns == 5_000_000_000
+    assert config.max_fit_rms_ns == 5_000_000
+    assert config.max_abs_drift_ppm == 2000.0
+    assert config.max_mapping_age_ns == 5_000_000_000
+    assert config.reset_backstep_ns == 1_000_000_000
+    assert config.outlier_floor_ns == 10_000_000
+    assert config.outlier_sigma == 6.0
+
+
+def test_explicit_camera_mapper_config_still_overrides_default_policy() -> None:
+    config = mapper_config()
+    tracker = CameraClockTracker(CameraRole.OVERVIEW, mapper_config=config)
+
+    assert tracker.mapper.config is config
+
+
+def test_default_camera_clock_policy_stays_valid_under_slow_receive_jitter() -> None:
+    fps = 20
+    frame_count = fps * 12
+    step_ns = 1_000_000_000 // fps
+    base_pc_ns = 10_000_000_000
+    receive_times = []
+    for index in range(frame_count):
+        source_ns = index * step_ns
+        time_s = index / fps
+        jitter_ns = round(4_000_000 * math.sin(2.0 * math.pi * time_s / 4.0))
+        receive_times.append(base_pc_ns + source_ns + jitter_ns)
+
+    observation_times = iter(value + 1_000_000 for value in receive_times)
+    tracker = CameraClockTracker(
+        CameraRole.OVERVIEW,
+        observation_clock_ns=observation_times.__next__,
+    )
+
+    post_warmup_states = []
+    for index, receive_ns in enumerate(receive_times):
+        observation = tracker.observe_frame(
+            frame(
+                generation=1,
+                source=FrameTimestampSource.SENSOR_RTP_PTS,
+                source_timestamp_ns=index * step_ns,
+                receive_timestamp_ns=receive_ns,
+            )
+        )
+        if observation.diagnostics.device_span_ns >= 5_000_000_000:
+            post_warmup_states.append(observation.diagnostics.state)
+
+    assert post_warmup_states
+    assert set(post_warmup_states) == {ClockMappingState.VALID}
 
 
 def test_sensor_frame_forms_receive_anchored_clock_sync_sample() -> None:

@@ -310,6 +310,34 @@ def _mediator(
     return mediator, turret, controls
 
 
+def _warm_camera_clock(
+    mediator: Mediator,
+    *,
+    camera: CameraRole = CameraRole.OVERVIEW,
+    generation: int = 1,
+    start_frame_id: int = 1,
+    count: int = 16,
+) -> VisionResult:
+    latest = None
+    for index in range(count):
+        source_ns = index * 400_000_000
+        jitter_ns = 1_000_000 if index % 2 else -1_000_000
+        latest = _result(
+            camera,
+            generation,
+            frame_id=start_frame_id + index,
+            timestamp_ns=10_000_000_000 + source_ns + jitter_ns,
+            source_timestamp_ns=source_ns,
+        )
+        assert mediator.accept_vision_result(latest)
+
+    assert latest is not None
+    observation = mediator.camera_clock_observation(camera)
+    assert observation is not None
+    assert observation.receive_anchored_timestamp is not None
+    return latest
+
+
 def _accept_main(mediator: Mediator, *, generation: int = 1) -> VisionResult:
     camera = mediator.main_camera
     assert mediator.accept_camera_session(_session(camera, generation))
@@ -707,27 +735,8 @@ def test_camera_time_is_observed_while_tracking_control_stays_legacy_by_default(
     assert not mediator.use_camera_time_for_tracking
     assert mediator.accept_camera_session(_session(CameraRole.OVERVIEW, 1))
 
-    latest = None
-    receives = (
-        10_000_000_000,
-        10_401_000_000,
-        10_799_000_000,
-        11_202_000_000,
-    )
-    for frame_id, (source_ns, receive_ns) in enumerate(
-        zip((0, 400_000_000, 800_000_000, 1_200_000_000), receives, strict=True),
-        start=1,
-    ):
-        latest = _result(
-            CameraRole.OVERVIEW,
-            1,
-            frame_id=frame_id,
-            timestamp_ns=receive_ns,
-            source_timestamp_ns=source_ns,
-        )
-        assert mediator.accept_vision_result(latest)
+    latest = _warm_camera_clock(mediator)
 
-    assert latest is not None
     observation = mediator.camera_clock_observation(CameraRole.OVERVIEW)
     assert observation is not None
     assert observation.receive_anchored_timestamp is not None
@@ -745,23 +754,7 @@ def test_camera_time_checkbox_mode_uses_mapped_time_after_mapper_is_ready() -> N
     )
     assert mediator.accept_camera_session(_session(CameraRole.OVERVIEW, 1))
 
-    latest = None
-    for frame_id, source_ns, receive_ns in (
-        (1, 0, 10_000_000_000),
-        (2, 400_000_000, 10_401_000_000),
-        (3, 800_000_000, 10_799_000_000),
-        (4, 1_200_000_000, 11_202_000_000),
-    ):
-        latest = _result(
-            CameraRole.OVERVIEW,
-            1,
-            frame_id=frame_id,
-            timestamp_ns=receive_ns,
-            source_timestamp_ns=source_ns,
-        )
-        assert mediator.accept_vision_result(latest)
-
-    assert latest is not None
+    latest = _warm_camera_clock(mediator)
     request = _request(mediator, latest)
     assert mediator.accept_target_lifecycle_event(_acquired(request))
     assert mediator.tracking_estimator.sample_count == 1
@@ -775,9 +768,9 @@ def test_camera_time_checkbox_mode_uses_mapped_time_after_mapper_is_ready() -> N
     current = _result(
         CameraRole.OVERVIEW,
         1,
-        frame_id=5,
-        timestamp_ns=11_602_000_000,
-        source_timestamp_ns=1_600_000_000,
+        frame_id=17,
+        timestamp_ns=16_401_000_000,
+        source_timestamp_ns=6_400_000_000,
     )
     assert mediator.accept_vision_result(current)
     observation = mediator.camera_clock_observation(CameraRole.OVERVIEW)
@@ -796,9 +789,9 @@ def test_camera_time_checkbox_mode_uses_mapped_time_after_mapper_is_ready() -> N
     legacy = _result(
         CameraRole.OVERVIEW,
         1,
-        frame_id=6,
-        timestamp_ns=12_001_000_000,
-        source_timestamp_ns=2_000_000_000,
+        frame_id=18,
+        timestamp_ns=16_799_000_000,
+        source_timestamp_ns=6_800_000_000,
     )
     assert mediator.accept_vision_result(legacy)
     assert turret.tracking_controls[-1].observation_timestamp_ns == (
@@ -846,21 +839,7 @@ def test_camera_clock_observability_logs_session_state_and_snapshots(caplog) -> 
     caplog.set_level(logging.DEBUG, logger="navmin.core.mediator")
     assert mediator.accept_camera_session(_session(CameraRole.OVERVIEW, 1))
 
-    for frame_id, source_ns, receive_ns in (
-        (1, 0, 10_000_000_000),
-        (2, 400_000_000, 10_401_000_000),
-        (3, 800_000_000, 10_799_000_000),
-        (4, 1_200_000_000, 11_202_000_000),
-    ):
-        assert mediator.accept_vision_result(
-            _result(
-                CameraRole.OVERVIEW,
-                1,
-                frame_id=frame_id,
-                timestamp_ns=receive_ns,
-                source_timestamp_ns=source_ns,
-            )
-        )
+    _warm_camera_clock(mediator)
 
     messages = [
         record.getMessage()
@@ -916,17 +895,15 @@ def test_enabled_camera_time_logs_fallback_then_mapped_basis(caplog) -> None:
 
     caplog.set_level(logging.INFO, logger="navmin.core.mediator")
     mediator.set_use_camera_time_for_tracking(True)
-    for frame_id, source_ns, receive_ns in (
-        (2, 400_000_000, 10_401_000_000),
-        (3, 800_000_000, 10_799_000_000),
-        (4, 1_200_000_000, 11_202_000_000),
-    ):
+    for index in range(1, 16):
+        source_ns = index * 400_000_000
+        jitter_ns = 1_000_000 if index % 2 else -1_000_000
         assert mediator.accept_vision_result(
             _result(
                 CameraRole.OVERVIEW,
                 1,
-                frame_id=frame_id,
-                timestamp_ns=receive_ns,
+                frame_id=index + 1,
+                timestamp_ns=10_000_000_000 + source_ns + jitter_ns,
                 source_timestamp_ns=source_ns,
             )
         )

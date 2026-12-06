@@ -261,21 +261,22 @@ class _FrameSchedule:
     receive_offset_ns: int
 
 
-_GEN1 = (
-    _FrameSchedule(0, 0),
-    _FrameSchedule(400_000_000, 400_400_000),
-    _FrameSchedule(800_000_000, 799_600_000),
-    _FrameSchedule(1_200_000_000, 1_200_800_000),
-    _FrameSchedule(1_600_000_000, 1_599_200_000),
-    _FrameSchedule(2_000_000_000, 2_000_600_000),
-)
-_GEN2 = (
-    _FrameSchedule(0, 0),
-    _FrameSchedule(400_000_000, 400_500_000),
-    _FrameSchedule(800_000_000, 799_700_000),
-    _FrameSchedule(1_200_000_000, 1_200_600_000),
-    _FrameSchedule(1_600_000_000, 1_600_100_000),
-)
+def _clock_schedule(count: int, *, jitter_ns: int) -> tuple[_FrameSchedule, ...]:
+    return tuple(
+        _FrameSchedule(
+            source_ns=index * 400_000_000,
+            receive_offset_ns=(
+                index * 400_000_000 + (jitter_ns if index % 2 else -jitter_ns)
+            ),
+        )
+        for index in range(count)
+    )
+
+
+# Production camera-clock policy intentionally warms over >=5 s.  Keep the proof
+# long enough to exercise receive-time fallback first, then the mapped-time path.
+_GEN1 = _clock_schedule(18, jitter_ns=800_000)
+_GEN2 = _clock_schedule(16, jitter_ns=600_000)
 
 
 def _tracking_config() -> TrackingControlConfig:
@@ -441,7 +442,7 @@ def run_deterministic_tracking_time_integration_proof() -> TrackingTimeDetermini
     states1: list[str] = []
     latest: VisionResult | None = None
     try:
-        for frame_id, item in enumerate(_GEN1[:4], start=1):
+        for frame_id, item in enumerate(_GEN1[:16], start=1):
             decoded = _emit_injected(
                 source=source,
                 factory=factory,
@@ -461,16 +462,16 @@ def run_deterministic_tracking_time_integration_proof() -> TrackingTimeDetermini
             raise TrackingTimeIntegrationProofError("OFF mode did not use receive time")
 
         mediator.set_use_camera_time_for_tracking(True)
-        item = _GEN1[4]
+        item = _GEN1[16]
         decoded = _emit_injected(
             source=source,
             factory=factory,
             receive_clock=receive_clock,
             receive_ns=base + item.receive_offset_ns,
             source_ns=item.source_ns,
-            frame_id=5,
+            frame_id=17,
         )
-        on_result = _result_from_decoded(decoded, generation=1, frame_id=5)
+        on_result = _result_from_decoded(decoded, generation=1, frame_id=17)
         states1.append(_accept_result(mediator, on_result))
         on_control = _last_control(turret)
         on_observation = mediator.camera_clock_observation(CameraRole.OVERVIEW)
@@ -481,16 +482,16 @@ def run_deterministic_tracking_time_integration_proof() -> TrackingTimeDetermini
             raise TrackingTimeIntegrationProofError("ON mode did not use mapped camera time")
 
         mediator.set_use_camera_time_for_tracking(False)
-        item = _GEN1[5]
+        item = _GEN1[17]
         decoded = _emit_injected(
             source=source,
             factory=factory,
             receive_clock=receive_clock,
             receive_ns=base + item.receive_offset_ns,
             source_ns=item.source_ns,
-            frame_id=6,
+            frame_id=18,
         )
-        off_again_result = _result_from_decoded(decoded, generation=1, frame_id=6)
+        off_again_result = _result_from_decoded(decoded, generation=1, frame_id=18)
         states1.append(_accept_result(mediator, off_again_result))
         off_again_control = _last_control(turret)
         if off_again_control.observation_timestamp_ns != (
@@ -521,7 +522,7 @@ def run_deterministic_tracking_time_integration_proof() -> TrackingTimeDetermini
         mediator.set_use_camera_time_for_tracking(True)
 
         states2: list[str] = []
-        gen2_base = base + 5_000_000_000
+        gen2_base = base + 8_000_000_000
         first = _GEN2[0]
         decoded = _emit_injected(
             source=source,
@@ -541,7 +542,7 @@ def run_deterministic_tracking_time_integration_proof() -> TrackingTimeDetermini
             )
 
         final_result = first_result
-        for frame_id, item in enumerate(_GEN2[1:4], start=2):
+        for frame_id, item in enumerate(_GEN2[1:], start=2):
             decoded = _emit_injected(
                 source=source,
                 factory=factory,

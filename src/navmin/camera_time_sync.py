@@ -24,6 +24,22 @@ from navmin.time_sync import (
     MappedTimestamp,
 )
 
+# Camera receive timestamps include encode/network/decode scheduling jitter.  A short
+# fit window makes that jitter look like device-clock drift even when the sensor RTP
+# clock itself is continuous.  Keep the generic ClockMapper defaults unchanged and
+# use a camera-specific, still bounded history with a longer observation span.
+_CAMERA_CLOCK_MAPPER_CONFIG = ClockMapperConfig(
+    capacity=128,
+    min_samples=16,
+    min_span_ns=5_000_000_000,
+    max_fit_rms_ns=5_000_000,
+    max_abs_drift_ppm=2000.0,
+    max_mapping_age_ns=5_000_000_000,
+    reset_backstep_ns=1_000_000_000,
+    outlier_floor_ns=10_000_000,
+    outlier_sigma=6.0,
+)
+
 
 class CameraPcTimeBasis(Enum):
     RECEIVE_TIME = "receive-time"
@@ -96,7 +112,10 @@ class CameraClockTracker:
         if receive_anchor_uncertainty_ns < 0:
             raise ValueError("receive_anchor_uncertainty_ns must be >= 0")
         self.camera = camera
-        self._mapper = ClockMapper(mapper_config)
+        effective_mapper_config = (
+            _CAMERA_CLOCK_MAPPER_CONFIG if mapper_config is None else mapper_config
+        )
+        self._mapper = ClockMapper(effective_mapper_config)
         self._receive_anchor_uncertainty_ns = receive_anchor_uncertainty_ns
         self._observation_clock_ns = observation_clock_ns
         self._generation: int | None = None

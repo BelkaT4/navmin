@@ -985,49 +985,66 @@ def test_transport_sources_declare_reconnect_capability() -> None:
     assert rtsp.supports_reconnect
 
 
-def test_sensor_rtp_pts_source_rejects_missing_duplicate_and_backward_pts() -> None:
+@pytest.mark.parametrize("first_pts", [None, -1])
+def test_sensor_rtp_pts_source_falls_back_to_receive_time_when_first_pts_is_bad(
+    first_pts: int | None,
+) -> None:
     factory = _BackendHistoryFactory()
     source = GStreamerRtpJpegSource(
         rtp_source_config(timestamp_mode=RtpJpegTimestampMode.SENSOR_RTP_PTS),
-        timestamp_clock_ns=iter((101, 202, 303, 404)).__next__,
+        timestamp_clock_ns=iter((101, 202, 303)).__next__,
         backend_factory=factory,
     )
 
     source.start()
     first_backend = factory.backends[-1]
-    first_backend.on_frame(frame(10), 0)
+    first_backend.on_frame(frame(10), first_pts)
     first = source.read()
     assert first is not None
-    assert first.transport_timestamp_ns == 0
+    assert first.transport_timestamp_ns == first_pts
+    assert first.source_timestamp is not None
+    assert first.source_timestamp.source is FrameTimestampSource.RECEIVE_TIME
+    assert first.source_timestamp.timestamp_ns == 101
+    assert source.failure is None
 
+    # Once the source session falls back, it must stay on one timestamp source
+    # for the whole generation even if later frames contain a usable PTS.
     first_backend.on_frame(frame(11), 50_000_000)
     second = source.read()
     assert second is not None
-    assert second.transport_timestamp_ns == 50_000_000
+    assert second.source_timestamp is not None
+    assert second.source_timestamp.source is FrameTimestampSource.RECEIVE_TIME
+    assert second.source_timestamp.timestamp_ns == 202
+    assert source.failure is None
 
-    first_backend.on_frame(frame(12), 50_000_000)
-    failure = source.failure
-    assert isinstance(failure, CameraTimestampDiscontinuityError)
-    assert "not strictly increasing" in str(failure)
-    assert source.read() is None
-    first_backend.on_frame(frame(13), 100_000_000)
-    assert source.read() is None
-
+    # A later source session retries the configured sensor timestamp mode.
     source.stop()
     source.start()
     second_backend = factory.backends[-1]
-    second_backend.on_frame(frame(20), None)
-    failure = source.failure
-    assert isinstance(failure, CameraTimestampDiscontinuityError)
-    assert "without PTS" in str(failure)
-    assert source.read() is None
-
+    second_backend.on_frame(frame(20), 0)
+    retried = source.read()
+    assert retried is not None
+    assert retried.source_timestamp is not None
+    assert retried.source_timestamp.source is FrameTimestampSource.SENSOR_RTP_PTS
+    assert retried.source_timestamp.timestamp_ns == 0
     source.stop()
+
+
+def test_sensor_rtp_pts_source_marks_discontinuity_after_valid_pts_for_reconnect(
+) -> None:
+    factory = _BackendHistoryFactory()
+    source = GStreamerRtpJpegSource(
+        rtp_source_config(timestamp_mode=RtpJpegTimestampMode.SENSOR_RTP_PTS),
+        timestamp_clock_ns=iter((101, 202)).__next__,
+        backend_factory=factory,
+    )
+
     source.start()
-    third_backend = factory.backends[-1]
-    third_backend.on_frame(frame(30), 100_000_000)
+    backend = factory.backends[-1]
+    backend.on_frame(frame(10), 100_000_000)
     assert source.read() is not None
-    third_backend.on_frame(frame(31), 90_000_000)
+
+    backend.on_frame(frame(11), 90_000_000)
     failure = source.failure
     assert isinstance(failure, CameraTimestampDiscontinuityError)
     assert "previous=100000000 current=90000000" in str(failure)
@@ -1035,12 +1052,12 @@ def test_sensor_rtp_pts_source_rejects_missing_duplicate_and_backward_pts() -> N
     source.stop()
 
 
-def test_sensor_rtp_pts_worker_recreates_receiver_after_timestamp_discontinuity(
+def test_sensor_rtp_pts_worker_reconnects_to_receive_time_fallback_then_retries_sensor(
 ) -> None:
     factory = _BackendHistoryFactory()
     source = GStreamerRtpJpegSource(
         rtp_source_config(timestamp_mode=RtpJpegTimestampMode.SENSOR_RTP_PTS),
-        timestamp_clock_ns=iter((101, 202, 303, 404, 505)).__next__,
+        timestamp_clock_ns=iter((101, 202, 303, 404, 505, 606)).__next__,
         backend_factory=factory,
     )
     pipeline = _pipeline()
@@ -1060,7 +1077,10 @@ def test_sensor_rtp_pts_worker_recreates_receiver_after_timestamp_discontinuity(
     assert first_result is not None
     assert first_result.frame.generation == 1
     assert first_result.frame.source_timestamp is not None
-    assert first_result.frame.source_timestamp.source is FrameTimestampSource.SENSOR_RTP_PTS
+    assert (
+        first_result.frame.source_timestamp.source
+        is FrameTimestampSource.SENSOR_RTP_PTS
+    )
     assert first_result.frame.source_timestamp.timestamp_ns == 0
 
     first_backend.on_frame(frame(11), 50_000_000)
@@ -1075,29 +1095,43 @@ def test_sensor_rtp_pts_worker_recreates_receiver_after_timestamp_discontinuity(
     _wait_until(lambda: pipeline.generation == 2 and len(factory.backends) == 2)
     assert first_backend.stopped
     second_backend = factory.backends[1]
-    second_backend.on_frame(frame(20), 0)
+    second_backend.on_frame(frame(20), None)
     _wait_until(
         lambda: (
             pipeline.latest_result.get() is not None
             and pipeline.latest_result.get().frame.generation == 2
         )
     )
-    recovered = pipeline.latest_result.get()
-    assert recovered is not None
-    assert recovered.frame.generation == 2
-    assert recovered.frame.source_timestamp is not None
-    assert recovered.frame.source_timestamp.source is FrameTimestampSource.SENSOR_RTP_PTS
-    assert recovered.frame.source_timestamp.timestamp_ns == 0
-    assert np.array_equal(recovered.frame.image, frame(20))
+    fallback = pipeline.latest_result.get()
+    assert fallback is not None
+    assert fallback.frame.generation == 2
+    assert fallback.frame.source_timestamp is not None
+    assert fallback.frame.source_timestamp.source is FrameTimestampSource.RECEIVE_TIME
+    assert (
+        fallback.frame.source_timestamp.timestamp_ns
+        == fallback.frame.receive_timestamp_ns
+    )
+    assert source.failure is None
 
-    second_backend.on_frame(frame(21), 50_000_000)
+    # A later transport reconnect is a new generation and retries sensor PTS.
+    second_backend.polled_failure = CameraSourceError("force timestamp retry")
+    _wait_until(lambda: pipeline.generation == 3 and len(factory.backends) == 3)
+    assert second_backend.stopped
+    third_backend = factory.backends[2]
+    third_backend.on_frame(frame(30), 0)
     _wait_until(
         lambda: (
             pipeline.latest_result.get() is not None
-            and pipeline.latest_result.get().frame.generation == 2
-            and pipeline.latest_result.get().frame.frame_id >= 1
+            and pipeline.latest_result.get().frame.generation == 3
         )
     )
+    retried = pipeline.latest_result.get()
+    assert retried is not None
+    assert retried.frame.generation == 3
+    assert retried.frame.source_timestamp is not None
+    assert retried.frame.source_timestamp.source is FrameTimestampSource.SENSOR_RTP_PTS
+    # PTS=0 proves no previous-session PTS contaminates the new generation.
+    assert retried.frame.source_timestamp.timestamp_ns == 0
     assert source.failure is None
     assert worker.stop(timeout=1.0)
 

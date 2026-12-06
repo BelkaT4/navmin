@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -183,3 +184,14 @@ def test_raspberry_camera_services_match_hardware_mapping(
     assert f"--port {port}" in unit
     assert "--width 1296 --height 976 --fps 20" in unit
     assert extra_args in unit
+
+
+def test_production_raspberry_camera_config_uses_sensor_rtp_pts() -> None:
+    config_path = REPO_ROOT / "config" / "navmin.json"
+    data = json.loads(config_path.read_text(encoding="utf-8"))
+
+    cameras = data["vision"]["cameras"]
+    for name in ("overview", "stereo-left", "stereo-right"):
+        source = cameras[name]["source"]
+        assert source["type"] == "rtp-jpeg"
+        assert source["timestamp-mode"] == "sensor-rtp-pts"
