@@ -1,5 +1,5 @@
 {
-  "schema-version": 9,
+  "schema-version": 11,
   "vision": {
     "processing-scope": "main-and-preview",
     "cameras": {
@@ -59,11 +59,11 @@
     "target-lost-timeout-ms": 2000,
     "aim-points": {
       "overview": {
-        "x-px": null,
-        "y-px": null
+        "x-px": 637,
+        "y-px": 492
       },
       "stereo-left": {
-        "x-px": 614,
+        "x-px": 609,
         "y-px": 567
       },
       "stereo-right": {
@@ -158,6 +158,7 @@
     "show-fps": true,
     "show-stereo-right-diagnostics": false,
     "show-stereo-right-camera": true,
+    "aim-point-step-px": 5,
     "vt11": {
       "experimental-rev6": true,
       "low-light-blur-mode": true,
@@ -246,6 +247,138 @@
             "device-guid": "0300e9944c050000c405000000810000",
             "device-name": "Sony Computer Entertainment Wireless controller",
             "button": 5
+          }
+        },
+        "aim-point-toggle": {
+          "binding-1": null,
+          "binding-2": {
+            "type": "joystick-button",
+            "device-guid": "0300e9944c050000c405000000810000",
+            "device-name": "Sony Computer Entertainment Wireless controller",
+            "button": 2
+          }
+        },
+        "aim-point-left": {
+          "binding-1": {
+            "type": "keyboard-key",
+            "key": "Left"
+          },
+          "binding-2": {
+            "type": "joystick-hat",
+            "device-guid": "0300e9944c050000c405000000810000",
+            "device-name": "Sony Computer Entertainment Wireless controller",
+            "hat": 0,
+            "direction": "left"
+          }
+        },
+        "aim-point-right": {
+          "binding-1": {
+            "type": "keyboard-key",
+            "key": "Right"
+          },
+          "binding-2": {
+            "type": "joystick-hat",
+            "device-guid": "0300e9944c050000c405000000810000",
+            "device-name": "Sony Computer Entertainment Wireless controller",
+            "hat": 0,
+            "direction": "right"
+          }
+        },
+        "aim-point-up": {
+          "binding-1": {
+            "type": "keyboard-key",
+            "key": "Up"
+          },
+          "binding-2": {
+            "type": "joystick-hat",
+            "device-guid": "0300e9944c050000c405000000810000",
+            "device-name": "Sony Computer Entertainment Wireless controller",
+            "hat": 0,
+            "direction": "up"
+          }
+        },
+        "aim-point-down": {
+          "binding-1": {
+            "type": "keyboard-key",
+            "key": "Down"
+          },
+          "binding-2": {
+            "type": "joystick-hat",
+            "device-guid": "0300e9944c050000c405000000810000",
+            "device-name": "Sony Computer Entertainment Wireless controller",
+            "hat": 0,
+            "direction": "down"
+          }
+        },
+        "toggle-recording": {
+          "binding-1": null,
+          "binding-2": {
+            "type": "joystick-button",
+            "device-guid": "0300e9944c050000c405000000810000",
+            "device-name": "Sony Computer Entertainment Wireless controller",
+            "button": 8
+          }
+        },
+        "toggle-motor": {
+          "binding-1": null,
+          "binding-2": {
+            "type": "joystick-button",
+            "device-guid": "0300e9944c050000c405000000810000",
+            "device-name": "Sony Computer Entertainment Wireless controller",
+            "button": 1
+          }
+        },
+        "toggle-turret-mode": {
+          "binding-1": null,
+          "binding-2": {
+            "type": "joystick-button",
+            "device-guid": "0300e9944c050000c405000000810000",
+            "device-name": "Sony Computer Entertainment Wireless controller",
+            "button": 3
+          }
+        },
+        "emergency-stop": {
+          "binding-1": null,
+          "binding-2": {
+            "type": "joystick-button",
+            "device-guid": "0300e9944c050000c405000000810000",
+            "device-name": "Sony Computer Entertainment Wireless controller",
+            "button": 10
+          }
+        },
+        "prediction-horizon-decrease": {
+          "binding-1": {
+            "type": "keyboard-key",
+            "key": "Left"
+          },
+          "binding-2": {
+            "type": "joystick-hat",
+            "device-guid": "0300e9944c050000c405000000810000",
+            "device-name": "Sony Computer Entertainment Wireless controller",
+            "hat": 0,
+            "direction": "left"
+          }
+        },
+        "prediction-horizon-increase": {
+          "binding-1": {
+            "type": "keyboard-key",
+            "key": "Right"
+          },
+          "binding-2": {
+            "type": "joystick-hat",
+            "device-guid": "0300e9944c050000c405000000810000",
+            "device-name": "Sony Computer Entertainment Wireless controller",
+            "hat": 0,
+            "direction": "right"
+          }
+        },
+        "cycle-camera": {
+          "binding-1": null,
+          "binding-2": {
+            "type": "joystick-button",
+            "device-guid": "0300e9944c050000c405000000810000",
+            "device-name": "Sony Computer Entertainment Wireless controller",
+            "button": 9
           }
         }
       }
