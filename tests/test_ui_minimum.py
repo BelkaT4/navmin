@@ -35,6 +35,7 @@ from navmin.config.models import (
     KeyboardKeyBindingConfig,
     OperatorInputConfig,
     PidControllerConfig,
+    ProcessingScope,
     Stm32Config,
     TrackingControlConfig,
     TrackingVisualizationConfig,
@@ -490,6 +491,10 @@ def _window(
     ui_config: UiConfig | None = None,
     persist_ui_config: Callable[[UiConfig], None] | None = None,
     apply_vt11_ui_config: Callable[[Vt11UiConfig], None] | None = None,
+    vision_processing_scope: ProcessingScope = ProcessingScope.MAIN_AND_PREVIEW,
+    apply_vision_processing_scope: (
+        Callable[[ProcessingScope, CameraRole], None] | None
+    ) = None,
     apply_tracking_control_tuning: (
         Callable[[TrackingControlConfig], None] | None
     ) = None,
@@ -563,6 +568,8 @@ def _window(
         ),
         persist_ui_config=persist_ui_config,
         apply_vt11_ui_config=apply_vt11_ui_config,
+        vision_processing_scope=vision_processing_scope,
+        apply_vision_processing_scope=apply_vision_processing_scope,
         tracking_control_config=mediator.tracking_estimator.config,
         apply_tracking_control_tuning=(
             apply_tracking_control_tuning or (lambda _config: None)
@@ -1385,6 +1392,83 @@ def test_video_view_tracking_diagnostics_are_exact_frame_and_main_only(
     preview.set_prepared_frame(prepared)
     preview.set_tracking_diagnostics(exact)
     assert preview.tracking_diagnostics is None
+
+
+def test_video_view_fps_uses_frame_identity_receive_time_and_resets(
+    qt_application: QApplication,
+) -> None:
+    view = VideoView(
+        camera=CameraRole.OVERVIEW,
+        preview=False,
+        stale_timeout_ns=500_000_000,
+        show_fps=True,
+    )
+
+    view.set_prepared_frame(
+        prepare_vision_frame(
+            _result(
+                CameraRole.OVERVIEW,
+                1,
+                frame_id=10,
+                timestamp_ns=1_000_000_000,
+            )
+        )
+    )
+    assert view.displayed_fps is None
+
+    view.set_prepared_frame(
+        prepare_vision_frame(
+            _result(
+                CameraRole.OVERVIEW,
+                1,
+                frame_id=20,
+                timestamp_ns=1_500_000_000,
+            )
+        )
+    )
+    assert view.displayed_fps == pytest.approx(20.0)
+
+    view.set_prepared_frame(
+        prepare_vision_frame(
+            _result(
+                CameraRole.OVERVIEW,
+                2,
+                frame_id=0,
+                timestamp_ns=2_000_000_000,
+            )
+        )
+    )
+    assert view.displayed_fps is None
+
+    view.set_camera(CameraRole.STEREO_LEFT)
+    assert view.displayed_fps is None
+
+
+def test_processing_scope_checkbox_follows_large_camera_and_uses_existing_scope(
+    qt_application: QApplication,
+) -> None:
+    applied: list[tuple[ProcessingScope, CameraRole]] = []
+    window, mediator, _turret, _bindings_value, _states = _window(
+        qt_application,
+        vision_processing_scope=ProcessingScope.MAIN_ONLY,
+        apply_vision_processing_scope=(
+            lambda scope, camera: applied.append((scope, camera))
+        ),
+    )
+
+    assert window.operator_window.detector_main_camera_only_checkbox.isChecked()
+
+    window.swap_main_preview()
+    assert mediator.main_camera is CameraRole.STEREO_LEFT
+    assert applied[-1] == (ProcessingScope.MAIN_ONLY, CameraRole.STEREO_LEFT)
+
+    window.operator_window.detector_main_camera_only_checkbox.setChecked(False)
+    qt_application.processEvents()
+    assert applied[-1] == (
+        ProcessingScope.MAIN_AND_PREVIEW,
+        CameraRole.STEREO_LEFT,
+    )
+    window.close()
 
 
 def test_main_window_binds_tracking_diagnostics_only_to_matching_displayed_frame(

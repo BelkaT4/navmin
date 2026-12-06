@@ -1425,6 +1425,7 @@ def test_run_loaded_application_persists_all_operator_config_backed_updates_befo
         ),
     )
     selection = VisionProcessorSelection("Vt11VisionProcessor", "thermal")
+    processing_scope = ProcessingScope.MAIN_ONLY
     ui_config = replace(config.ui, show_stereo_right_camera=False)
 
     def apply_pid(value) -> None:
@@ -1446,6 +1447,12 @@ def test_run_loaded_application_persists_all_operator_config_backed_updates_befo
         assert saved_camera.vision_processor_profile == value.profile_name
         applied.append("processor")
 
+    def apply_processing_scope(scope, main_camera) -> None:
+        saved = load_config(config_path)
+        assert main_camera is CameraRole.OVERVIEW
+        assert saved.vision.processing_scope is scope
+        applied.append("processing-scope")
+
     ui_dependencies = SimpleNamespace(
         mediator=object(),
         camera_bindings={},
@@ -1463,6 +1470,8 @@ def test_run_loaded_application_persists_all_operator_config_backed_updates_befo
         apply_tracking_control_tuning=apply_tracking,
         tracking_visualization_config=config.tracking_visualization,
         ui_config=config.ui,
+        vision_processing_scope=config.vision.processing_scope,
+        apply_vision_processing_scope=apply_processing_scope,
         vision_processor_selections={
             CameraRole.OVERVIEW: VisionProcessorSelection(
                 "Legacy14VisionProcessor", "default"
@@ -1487,6 +1496,9 @@ def test_run_loaded_application_persists_all_operator_config_backed_updates_befo
         kwargs["apply_motion_limits_tuning"](limits)
         kwargs["apply_tracking_control_tuning"](tracking)
         kwargs["apply_vision_processor_selection"](CameraRole.OVERVIEW, selection)
+        kwargs["apply_vision_processing_scope"](
+            processing_scope, CameraRole.OVERVIEW
+        )
         kwargs["persist_ui_config"](ui_config)
         return 0
 
@@ -1496,13 +1508,20 @@ def test_run_loaded_application_persists_all_operator_config_backed_updates_befo
         ui_runner=ui_runner,
     )
 
-    assert applied == ["pid", "limits", "tracking", "processor"]
+    assert applied == [
+        "pid",
+        "limits",
+        "tracking",
+        "processor",
+        "processing-scope",
+    ]
     saved = load_config(config_path)
     assert saved.turret.controller == pid
     assert saved.turret.stm32 == limits
     assert saved.tracking_control == tracking
     assert saved.vision.cameras.overview.vision_processor_class == selection.class_name
     assert saved.vision.cameras.overview.vision_processor_profile == selection.profile_name
+    assert saved.vision.processing_scope is processing_scope
     assert saved.ui == ui_config
 
 

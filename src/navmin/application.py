@@ -20,6 +20,7 @@ from navmin.config.models import (
     AimingConfig,
     AppConfig,
     PidControllerConfig,
+    ProcessingScope,
     RtpJpegSourceConfig,
     Stm32Config,
     TrackingControlConfig,
@@ -70,6 +71,7 @@ from navmin.vision.gstreamer_source import (
     GStreamerRtspSource,
     initialize_gstreamer_runtime,
 )
+from navmin.vision.opencv_runtime import configure_opencv_threads
 from navmin.vision.pipeline import (
     build_precorrected_working_frame_corrector,
     overview_corrector,
@@ -170,6 +172,8 @@ class UiRuntimeDependencies:
     tracking_visualization_config: TrackingVisualizationConfig
     ui_config: UiConfig
     apply_vt11_ui_config: Callable[[Vt11UiConfig], None]
+    vision_processing_scope: ProcessingScope
+    apply_vision_processing_scope: Callable[[ProcessingScope, CameraRole], None]
     tracking_stereo_left_nominal_hfov_deg: float | None = None
     tracking_stereo_left_hfov_deg: float | None = None
     apply_tracking_stereo_left_hfov_deg: Callable[[float], None] | None = None
@@ -236,6 +240,8 @@ class ApplicationRuntime:
         motion_calibration_runtime: MotionCalibrationRuntime,
         recording_runtime: RecordingRuntime | None = None,
         vision_processor_selections: Mapping[CameraRole, VisionProcessorSelection] | None = None,
+        vision_processing_enabled: Mapping[CameraRole, bool] | None = None,
+        vision_processing_scope: ProcessingScope = ProcessingScope.MAIN_AND_PREVIEW,
     ) -> None:
         if not isinstance(turret_config, TurretConfig):
             raise TypeError("turret_config must be TurretConfig")
@@ -249,6 +255,8 @@ class ApplicationRuntime:
             raise TypeError("ui_config must be UiConfig")
         if recording_runtime is not None and not isinstance(recording_runtime, RecordingRuntime):
             raise TypeError("recording_runtime must be RecordingRuntime")
+        if not isinstance(vision_processing_scope, ProcessingScope):
+            raise TypeError("vision_processing_scope must be ProcessingScope")
         self.overview_worker = overview_worker
         self.stereo_left_worker = stereo_left_worker
         self.stereo_right_worker = stereo_right_worker
@@ -288,6 +296,21 @@ class ApplicationRuntime:
         if stereo_right_worker is not None:
             camera_workers[CameraRole.STEREO_RIGHT] = stereo_right_worker
         self._camera_workers = MappingProxyType(camera_workers)
+        base_processing = (
+            {camera: True for camera in camera_workers}
+            if vision_processing_enabled is None
+            else dict(vision_processing_enabled)
+        )
+        if set(base_processing) != set(camera_workers):
+            raise ValueError(
+                "vision_processing_enabled must match available camera workers"
+            )
+        self._base_vision_processing_enabled = MappingProxyType(base_processing)
+        self._vision_processing_scope = vision_processing_scope
+        self.apply_vision_processing_scope(
+            vision_processing_scope,
+            mediator.main_camera,
+        )
         camera_bindings = {
             CameraRole.OVERVIEW: self._binding(overview_worker),
             CameraRole.STEREO_LEFT: self._binding(stereo_left_worker),
@@ -346,6 +369,8 @@ class ApplicationRuntime:
             tracking_visualization_config=tracking_visualization_config,
             ui_config=ui_config,
             apply_vt11_ui_config=self.apply_vt11_ui_config,
+            vision_processing_scope=vision_processing_scope,
+            apply_vision_processing_scope=self.apply_vision_processing_scope,
             vision_processor_selections=self._vision_processor_selections,
             apply_vision_processor_selection=self.apply_vision_processor_selection,
             recording_runtime=self.recording_runtime,
@@ -529,6 +554,33 @@ class ApplicationRuntime:
             new_value=selection,
             apply_result="queued",
             reason=None,
+        )
+
+    def apply_vision_processing_scope(
+        self,
+        scope: ProcessingScope,
+        main_camera: CameraRole,
+    ) -> None:
+        """Apply the existing Vision processing scope without restarting streams."""
+        if not isinstance(scope, ProcessingScope):
+            raise TypeError("scope must be ProcessingScope")
+        if not isinstance(main_camera, CameraRole):
+            raise TypeError("main_camera must be CameraRole")
+        if main_camera not in self._camera_workers:
+            raise ValueError("main_camera must be an available camera worker")
+        self._vision_processing_scope = scope
+        for camera, worker in self._camera_workers.items():
+            worker.pipeline.set_processing_enabled(
+                self._base_vision_processing_enabled[camera]
+                and (
+                    scope is ProcessingScope.MAIN_AND_PREVIEW
+                    or camera is main_camera
+                )
+            )
+        LOGGER.info(
+            "Vision processing scope applied scope=%s main_camera=%s",
+            scope.value,
+            main_camera.value,
         )
 
     def apply_vt11_ui_config(self, config: Vt11UiConfig) -> None:
@@ -978,6 +1030,7 @@ def build_application_runtime(
     """Compose the production NavMin runtime from already-loaded typed inputs."""
     if not isinstance(config, AppConfig):
         raise TypeError("config must be AppConfig")
+    configure_opencv_threads(config.vision.opencv_threads)
     selected_factories = factories or ApplicationFactories()
 
     imu_runtime = None
@@ -1193,6 +1246,8 @@ def build_application_runtime(
         motion_calibration_runtime=motion_calibration_runtime,
         recording_runtime=recording_runtime,
         vision_processor_selections=vision_processor_selections,
+        vision_processing_enabled=vision_processing_enabled,
+        vision_processing_scope=config.vision.processing_scope,
     )
 
 

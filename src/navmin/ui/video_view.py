@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -300,6 +301,7 @@ class VideoView(QWidget):
         camera: CameraRole,
         preview: bool,
         stale_timeout_ns: int,
+        show_fps: bool = False,
         on_main_click: Callable[[VisionResult, float, float], None] | None = None,
         on_swap: Callable[[], None] | None = None,
         parent: QWidget | None = None,
@@ -308,6 +310,7 @@ class VideoView(QWidget):
         self._camera = camera
         self._preview = preview
         self._stale_timeout_ns = stale_timeout_ns
+        self._show_fps = bool(show_fps)
         self._on_main_click = on_main_click
         self._on_swap = on_swap
         self._prepared: PreparedVisionFrame | None = None
@@ -325,6 +328,9 @@ class VideoView(QWidget):
         self._show_best_candidate = False
         self._show_control_prediction = False
         self._stale = False
+        self._fps_generation: int | None = None
+        self._fps_samples: deque[tuple[int, int]] = deque(maxlen=32)
+        self._fps: float | None = None
         self.setMinimumSize(1, 1)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
 
@@ -354,6 +360,10 @@ class VideoView(QWidget):
     @property
     def is_stale(self) -> bool:
         return self._stale
+
+    @property
+    def displayed_fps(self) -> float | None:
+        return self._fps
 
     @property
     def aim_point(self) -> tuple[float, float] | None:
@@ -413,6 +423,7 @@ class VideoView(QWidget):
         if camera is self._camera:
             return
         self._camera = camera
+        self._reset_fps()
         self._target_distance = None
         self._aim_point = None
         self._aim_point_configured = False
@@ -428,6 +439,7 @@ class VideoView(QWidget):
             return
         self._prepared = prepared
         if prepared is None:
+            self._reset_fps()
             self._aim_point = None
             self._aim_point_configured = False
             self._tracking_diagnostics = None
@@ -435,6 +447,7 @@ class VideoView(QWidget):
             self._tracking_control_visualization = None
             self._control_prediction_overlay = None
         else:
+            self._observe_fps(prepared.result)
             if not self._diagnostics_match_result(
                 self._tracking_diagnostics,
                 prepared.result,
@@ -452,6 +465,46 @@ class VideoView(QWidget):
                 self._tracking_control_visualization = None
                 self._control_prediction_overlay = None
         self.update()
+
+    def _reset_fps(self) -> None:
+        self._fps_generation = None
+        self._fps_samples.clear()
+        self._fps = None
+
+    def _observe_fps(self, result: VisionResult) -> None:
+        frame = result.frame
+        if frame.camera is not self._camera:
+            self._reset_fps()
+            return
+        if self._fps_generation != frame.generation:
+            self._reset_fps()
+            self._fps_generation = frame.generation
+
+        sample = (frame.frame_id, frame.receive_timestamp_ns)
+        if self._fps_samples:
+            previous_frame_id, previous_timestamp_ns = self._fps_samples[-1]
+            if sample == (previous_frame_id, previous_timestamp_ns):
+                return
+            if (
+                frame.frame_id <= previous_frame_id
+                or frame.receive_timestamp_ns <= previous_timestamp_ns
+            ):
+                self._reset_fps()
+                self._fps_generation = frame.generation
+
+        self._fps_samples.append(sample)
+        if len(self._fps_samples) < 2:
+            self._fps = None
+            return
+        first_frame_id, first_timestamp_ns = self._fps_samples[0]
+        last_frame_id, last_timestamp_ns = self._fps_samples[-1]
+        frame_delta = last_frame_id - first_frame_id
+        elapsed_ns = last_timestamp_ns - first_timestamp_ns
+        self._fps = (
+            None
+            if frame_delta <= 0 or elapsed_ns <= 0
+            else frame_delta * 1_000_000_000.0 / elapsed_ns
+        )
 
     def set_tracking_diagnostics(
         self,
@@ -1078,6 +1131,14 @@ class VideoView(QWidget):
             if detail:
                 status_text = f"{status_text}: {detail[:60]}"
         text = f"{name}  •  {status_text}"
+        if self._show_fps:
+            if self._stale:
+                fps_text = "0.0 FPS"
+            elif self._fps is None:
+                fps_text = "FPS —"
+            else:
+                fps_text = f"{self._fps:.1f} FPS"
+            text = f"{text}  •  {fps_text}"
         painter.setFont(QFont("Sans Serif", 11, QFont.Weight.Bold))
         metrics = painter.fontMetrics()
         box = metrics.boundingRect(text).adjusted(-8, -5, 8, 5)

@@ -78,7 +78,12 @@ IDENTITY_3X3 = (
 )
 
 
-def _camera(port: int, *, enabled: bool = True) -> CameraConfig:
+def _camera(
+    port: int,
+    *,
+    enabled: bool = True,
+    processing_enabled: bool = False,
+) -> CameraConfig:
     return CameraConfig(
         enabled=enabled,
         source=RtpJpegSourceConfig(
@@ -86,14 +91,18 @@ def _camera(port: int, *, enabled: bool = True) -> CameraConfig:
             port=port,
             buffer_size=1,
         ),
-        processing_enabled=False,
+        processing_enabled=processing_enabled,
         vision_processor_class="Legacy14VisionProcessor",
         vision_processor_profile="default",
     )
 
 
-def _overview_camera(port: int) -> OverviewCameraConfig:
-    camera = _camera(port)
+def _overview_camera(
+    port: int,
+    *,
+    processing_enabled: bool = False,
+) -> OverviewCameraConfig:
+    camera = _camera(port, processing_enabled=processing_enabled)
     return OverviewCameraConfig(
         enabled=camera.enabled,
         source=camera.source,
@@ -137,6 +146,12 @@ def _config(
     stereo_right_enabled: bool = False,
     stereo_enabled: bool = False,
     imu_enabled: bool = False,
+    overview_processing_enabled: bool = False,
+    stereo_left_processing_enabled: bool = False,
+    stereo_right_processing_enabled: bool = False,
+    processing_scope: ProcessingScope = ProcessingScope.MAIN_AND_PREVIEW,
+    default_camera: CameraRole = CameraRole.OVERVIEW,
+    opencv_threads: int = 4,
 ) -> AppConfig:
     center = AimPointConfig(x_px=None, y_px=None)
     axis = AxisMechanicsConfig(
@@ -148,11 +163,22 @@ def _config(
     return AppConfig(
         schema_version=7,
         vision=VisionConfig(
-            processing_scope=ProcessingScope.MAIN_AND_PREVIEW,
+            processing_scope=processing_scope,
             cameras=CamerasConfig(
-                overview=_overview_camera(8888),
-                stereo_left=_camera(8889, enabled=stereo_left_enabled),
-                stereo_right=_camera(8890, enabled=stereo_right_enabled),
+                overview=_overview_camera(
+                    8888,
+                    processing_enabled=overview_processing_enabled,
+                ),
+                stereo_left=_camera(
+                    8889,
+                    enabled=stereo_left_enabled,
+                    processing_enabled=stereo_left_processing_enabled,
+                ),
+                stereo_right=_camera(
+                    8890,
+                    enabled=stereo_right_enabled,
+                    processing_enabled=stereo_right_processing_enabled,
+                ),
             ),
             distance=VisionDistanceConfig(
                 source=DistanceSource.MANUAL,
@@ -167,6 +193,7 @@ def _config(
             ),
             camera_stale_timeout_ms=500,
             simulation_mode=False,
+            opencv_threads=opencv_threads,
         ),
         aiming=AimingConfig(
             target_lost_timeout_ms=500,
@@ -212,7 +239,7 @@ def _config(
             emulate_stm32=False,
         ),
         ui=UiConfig(
-            default_camera=CameraRole.OVERVIEW,
+            default_camera=default_camera,
             show_fps=False,
             show_stereo_right_diagnostics=False,
             show_stereo_right_camera=True,
@@ -352,6 +379,12 @@ def _injected_runtime(
     stereo_right_enabled: bool = False,
     stereo_enabled: bool = False,
     imu_enabled: bool = False,
+    overview_processing_enabled: bool = False,
+    stereo_left_processing_enabled: bool = False,
+    stereo_right_processing_enabled: bool = False,
+    processing_scope: ProcessingScope = ProcessingScope.MAIN_AND_PREVIEW,
+    default_camera: CameraRole = CameraRole.OVERVIEW,
+    opencv_threads: int = 4,
     imu_runtime_factory=ImuRuntime,
     camera_motion_control_roles: frozenset[CameraRole] | None = None,
 ):
@@ -385,6 +418,12 @@ def _injected_runtime(
             stereo_right_enabled=stereo_right_enabled,
             stereo_enabled=stereo_enabled,
             imu_enabled=imu_enabled,
+            overview_processing_enabled=overview_processing_enabled,
+            stereo_left_processing_enabled=stereo_left_processing_enabled,
+            stereo_right_processing_enabled=stereo_right_processing_enabled,
+            processing_scope=processing_scope,
+            default_camera=default_camera,
+            opencv_threads=opencv_threads,
         ),
         overview_calibration=_overview_calibration(),
         stereo_calibration=_stereo_calibration(),
@@ -728,6 +767,89 @@ def test_stereo_right_enabled_is_owned_observable_and_wired_for_targeting() -> N
         CameraRole.STEREO_RIGHT,
     }
     assert runtime.mediator._vision_processing_enabled[CameraRole.STEREO_RIGHT] is False
+
+
+def test_processing_scope_main_and_preview_preserves_configured_processing() -> None:
+    runtime, _sources, _endpoint = _injected_runtime(
+        stereo_right_enabled=True,
+        overview_processing_enabled=True,
+        stereo_left_processing_enabled=True,
+        stereo_right_processing_enabled=True,
+        processing_scope=ProcessingScope.MAIN_AND_PREVIEW,
+    )
+
+    assert runtime.overview_worker.pipeline._processing_enabled
+    assert runtime.stereo_left_worker.pipeline._processing_enabled
+    assert runtime.stereo_right_worker is not None
+    assert runtime.stereo_right_worker.pipeline._processing_enabled
+
+
+def test_processing_scope_main_only_follows_main_camera_without_restarting_workers() -> None:
+    runtime, _sources, _endpoint = _injected_runtime(
+        stereo_right_enabled=True,
+        overview_processing_enabled=True,
+        stereo_left_processing_enabled=True,
+        stereo_right_processing_enabled=True,
+        processing_scope=ProcessingScope.MAIN_ONLY,
+    )
+
+    assert runtime.overview_worker.pipeline._processing_enabled
+    assert not runtime.stereo_left_worker.pipeline._processing_enabled
+    assert runtime.stereo_right_worker is not None
+    assert not runtime.stereo_right_worker.pipeline._processing_enabled
+
+    runtime.ui_dependencies.apply_vision_processing_scope(
+        ProcessingScope.MAIN_ONLY,
+        CameraRole.STEREO_LEFT,
+    )
+
+    assert not runtime.overview_worker.pipeline._processing_enabled
+    assert runtime.stereo_left_worker.pipeline._processing_enabled
+    assert not runtime.stereo_right_worker.pipeline._processing_enabled
+
+    runtime.ui_dependencies.apply_vision_processing_scope(
+        ProcessingScope.MAIN_AND_PREVIEW,
+        CameraRole.STEREO_LEFT,
+    )
+    assert runtime.overview_worker.pipeline._processing_enabled
+    assert runtime.stereo_left_worker.pipeline._processing_enabled
+    assert runtime.stereo_right_worker.pipeline._processing_enabled
+
+
+def test_processing_scope_never_overrides_camera_processing_disabled() -> None:
+    runtime, _sources, _endpoint = _injected_runtime(
+        stereo_right_enabled=True,
+        overview_processing_enabled=True,
+        stereo_left_processing_enabled=True,
+        stereo_right_processing_enabled=False,
+        processing_scope=ProcessingScope.MAIN_ONLY,
+        default_camera=CameraRole.STEREO_RIGHT,
+    )
+
+    assert not runtime.overview_worker.pipeline._processing_enabled
+    assert not runtime.stereo_left_worker.pipeline._processing_enabled
+    assert runtime.stereo_right_worker is not None
+    assert not runtime.stereo_right_worker.pipeline._processing_enabled
+
+    runtime.ui_dependencies.apply_vision_processing_scope(
+        ProcessingScope.MAIN_AND_PREVIEW,
+        CameraRole.STEREO_RIGHT,
+    )
+    assert runtime.overview_worker.pipeline._processing_enabled
+    assert runtime.stereo_left_worker.pipeline._processing_enabled
+    assert not runtime.stereo_right_worker.pipeline._processing_enabled
+
+
+def test_application_composition_applies_configured_opencv_thread_limit(monkeypatch) -> None:
+    applied: list[int] = []
+    monkeypatch.setattr(
+        "navmin.application.configure_opencv_threads",
+        lambda count: applied.append(count) or count,
+    )
+
+    _injected_runtime(opencv_threads=3)
+
+    assert applied == [3]
 
 
 def test_stereo_right_can_be_an_explicit_camera_motion_control_role() -> None:

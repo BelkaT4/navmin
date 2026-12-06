@@ -103,6 +103,7 @@ class VisionConfig:
     distance: VisionDistanceConfig
     camera_stale_timeout_ms: int
     simulation_mode: bool
+    opencv_threads: int = 4
 
 
 @dataclass(frozen=True)
@@ -445,6 +446,7 @@ def config_apply_policy(path: str) -> ConfigApplyPolicy | None:
     if path in {
         "tracking-control.platform-motion.source",
         "tracking-control.platform-motion.video-latency-ms",
+        "vision.opencv-threads",
     }:
         return ConfigApplyPolicy.APPLICATION_RESTART
 

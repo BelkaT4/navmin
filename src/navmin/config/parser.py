@@ -358,6 +358,7 @@ def _parse_vision(value: Any, *, allow_missing_profile: bool = False) -> VisionC
             "camera-stale-timeout-ms",
             "simulation-mode",
         },
+        optional={"opencv-threads"},
     )
     scope = _enum_string(
         obj["processing-scope"],
@@ -457,6 +458,15 @@ def _parse_vision(value: Any, *, allow_missing_profile: bool = False) -> VisionC
             minimum=1,
         ),
         simulation_mode=_bool(obj["simulation-mode"], f"{path}.simulation-mode"),
+        opencv_threads=(
+            4
+            if "opencv-threads" not in obj
+            else _int(
+                obj["opencv-threads"],
+                f"{path}.opencv-threads",
+                minimum=1,
+            )
+        ),
     )
 
 
@@ -1610,6 +1620,7 @@ def config_to_mapping(config: AppConfig) -> dict[str, Any]:
             },
             "camera-stale-timeout-ms": config.vision.camera_stale_timeout_ms,
             "simulation-mode": config.vision.simulation_mode,
+            "opencv-threads": config.vision.opencv_threads,
         },
         "aiming": {
             "target-lost-timeout-ms": config.aiming.target_lost_timeout_ms,

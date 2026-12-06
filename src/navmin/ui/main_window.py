@@ -31,6 +31,7 @@ from navmin.config.models import (
     InputBindingConfig,
     OperatorInputConfig,
     PidControllerConfig,
+    ProcessingScope,
     Stm32Config,
     TrackingControlConfig,
     TrackingVisualizationConfig,
@@ -190,6 +191,10 @@ class MainWindow(QMainWindow):
         apply_tracking_stereo_right_hfov_deg: Callable[[float], None] | None = None,
         persist_ui_config: Callable[[UiConfig], None] | None = None,
         apply_vt11_ui_config: Callable[[Vt11UiConfig], None] | None = None,
+        vision_processing_scope: ProcessingScope = ProcessingScope.MAIN_AND_PREVIEW,
+        apply_vision_processing_scope: (
+            Callable[[ProcessingScope, CameraRole], None] | None
+        ) = None,
         vision_processor_selections: Mapping[CameraRole, VisionProcessorSelection] | None = None,
         apply_vision_processor_selection: (
             Callable[[CameraRole, VisionProcessorSelection], None] | None
@@ -249,6 +254,8 @@ class MainWindow(QMainWindow):
         self._last_operator_joystick_backend_ok: bool | None = None
         self._persist_ui_config = persist_ui_config
         self._apply_vt11_ui_config = apply_vt11_ui_config
+        self._vision_processing_scope = vision_processing_scope
+        self._apply_vision_processing_scope = apply_vision_processing_scope
         self._show_stereo_right_camera = bool(
             ui_config.show_stereo_right_camera
             and CameraRole.STEREO_RIGHT in self._available_cameras
@@ -258,6 +265,7 @@ class MainWindow(QMainWindow):
             and mediator.main_camera is CameraRole.STEREO_RIGHT
         ):
             mediator.select_main_camera(CameraRole.OVERVIEW)
+            self._apply_processing_scope()
             self._display_camera = CameraRole.OVERVIEW
         self._aiming_config = aiming_config
         self._on_apply_aiming_tuning = apply_aiming_tuning
@@ -295,6 +303,7 @@ class MainWindow(QMainWindow):
             camera=self._display_camera,
             preview=False,
             stale_timeout_ns=stale_timeout_ns,
+            show_fps=ui_config.show_fps,
             on_main_click=self._handle_main_click,
         )
         first_preview = preview_cameras[0]
@@ -303,12 +312,14 @@ class MainWindow(QMainWindow):
             camera=first_preview,
             preview=True,
             stale_timeout_ns=stale_timeout_ns,
+            show_fps=ui_config.show_fps,
             on_swap=self._select_first_preview,
         )
         self.preview_view_2 = VideoView(
             camera=second_preview,
             preview=True,
             stale_timeout_ns=stale_timeout_ns,
+            show_fps=ui_config.show_fps,
             on_swap=self._select_second_preview,
         )
         self.preview_view_2.setVisible(len(preview_cameras) > 1)
@@ -534,6 +545,8 @@ class MainWindow(QMainWindow):
             on_tracking_visualization_changed=self._set_tracking_visualization,
             vt11_ui_config=self._ui_config.vt11,
             on_vt11_ui_config_changed=self._set_vt11_ui_config,
+            vision_processing_scope=self._vision_processing_scope,
+            on_vision_processing_scope_changed=self._set_vision_processing_scope,
             operator_input_config=self._ui_config.input,
             on_operator_input_config_changed=self._set_operator_input_config,
             on_capture_input_binding=self._start_input_binding_capture,
@@ -682,6 +695,7 @@ class MainWindow(QMainWindow):
         self._set_aim_point_selection(False)
         if camera is not self._mediator.main_camera:
             self._mediator.select_main_camera(camera)
+            self._apply_processing_scope()
         self._display_camera = camera
         self._shown_main_camera = self._mediator.main_camera
         self._refresh_view_roles()
@@ -749,6 +763,27 @@ class MainWindow(QMainWindow):
         if self._persist_ui_config is not None:
             self._persist_ui_config(next_ui_config)
         self._ui_config = next_ui_config
+
+    def _set_vision_processing_scope(self, scope: ProcessingScope) -> None:
+        if not isinstance(scope, ProcessingScope):
+            raise TypeError("scope must be ProcessingScope")
+        if scope is self._vision_processing_scope:
+            return
+        previous = self._vision_processing_scope
+        self._vision_processing_scope = scope
+        try:
+            self._apply_processing_scope()
+        except Exception:
+            self._vision_processing_scope = previous
+            raise
+
+    def _apply_processing_scope(self) -> None:
+        if self._apply_vision_processing_scope is None:
+            return
+        self._apply_vision_processing_scope(
+            self._vision_processing_scope,
+            self._mediator.main_camera,
+        )
 
     def _set_operator_input_config(self, config: OperatorInputConfig) -> None:
         if not isinstance(config, OperatorInputConfig):
@@ -857,6 +892,7 @@ class MainWindow(QMainWindow):
             self._abort_motion_calibration("правая камера скрыта")
             self._set_aim_point_selection(False)
             self._mediator.select_main_camera(CameraRole.OVERVIEW)
+            self._apply_processing_scope()
             self._display_camera = CameraRole.OVERVIEW
             self._shown_main_camera = CameraRole.OVERVIEW
         if next_ui_config != self._ui_config and self._persist_ui_config is not None:
@@ -896,6 +932,7 @@ class MainWindow(QMainWindow):
         if self._mediator.main_camera is not self._shown_main_camera:
             previous = self._shown_main_camera
             self._shown_main_camera = self._mediator.main_camera
+            self._apply_processing_scope()
             if self._display_camera is previous:
                 self._display_camera = self._mediator.main_camera
             self._refresh_view_roles()

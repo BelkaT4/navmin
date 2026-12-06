@@ -10,6 +10,7 @@ from navmin.concurrency import LatestValue
 from navmin.config.models import (
     AimingConfig,
     PidControllerConfig,
+    ProcessingScope,
     Stm32Config,
     TrackingControlConfig,
     TrackingVisualizationConfig,
@@ -54,6 +55,10 @@ def run_ui(
     apply_tracking_stereo_right_hfov_deg: Callable[[float], None] | None = None,
     persist_ui_config: Callable[[UiConfig], None] | None = None,
     apply_vt11_ui_config: Callable[[Vt11UiConfig], None] | None = None,
+    vision_processing_scope: ProcessingScope = ProcessingScope.MAIN_AND_PREVIEW,
+    apply_vision_processing_scope: (
+        Callable[[ProcessingScope, CameraRole], None] | None
+    ) = None,
     vision_processor_selections: Mapping[CameraRole, VisionProcessorSelection] | None = None,
     apply_vision_processor_selection: (
         Callable[[CameraRole, VisionProcessorSelection], None] | None
@@ -103,6 +108,8 @@ def run_ui(
         ui_config=ui_config,
         persist_ui_config=persist_ui_config,
         apply_vt11_ui_config=apply_vt11_ui_config,
+        vision_processing_scope=vision_processing_scope,
+        apply_vision_processing_scope=apply_vision_processing_scope,
         vision_processor_selections=vision_processor_selections,
         apply_vision_processor_selection=apply_vision_processor_selection,
         recording_runtime=recording_runtime,

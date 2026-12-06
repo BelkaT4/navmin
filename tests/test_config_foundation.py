@@ -330,6 +330,28 @@ def test_tracking_control_round_trips_through_mapping() -> None:
     assert parse_config(config_to_mapping(config)) == config
 
 
+def test_opencv_threads_defaults_to_four_is_strict_and_round_trips() -> None:
+    data = _valid_config()
+
+    default_config = parse_config(data)
+    assert default_config.vision.opencv_threads == 4
+
+    data["vision"]["opencv-threads"] = 3
+    config = parse_config(data)
+    assert config.vision.opencv_threads == 3
+    assert config_to_mapping(config)["vision"]["opencv-threads"] == 3
+    assert parse_config(config_to_mapping(config)) == config
+
+    data["vision"]["opencv-threads"] = 0
+    with pytest.raises(ConfigValidationError, match="vision.opencv-threads"):
+        parse_config(data)
+
+    assert (
+        config_apply_policy("vision.opencv-threads")
+        is ConfigApplyPolicy.APPLICATION_RESTART
+    )
+
+
 def test_stereo_right_is_valid_default_camera_and_round_trips() -> None:
     data = _valid_config()
     data["ui"]["default-camera"] = "stereo-right"

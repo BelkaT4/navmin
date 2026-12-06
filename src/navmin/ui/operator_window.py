@@ -37,6 +37,7 @@ from navmin.config.models import (
     MouseButtonBindingConfig,
     OperatorInputConfig,
     PidControllerConfig,
+    ProcessingScope,
     Stm32Config,
     TrackingControlConfig,
     TrackingVisualizationConfig,
@@ -119,6 +120,8 @@ class OperatorWindow(QWidget):
         on_tracking_visualization_changed: Callable[[TrackingVisualizationConfig], None],
         vt11_ui_config: Vt11UiConfig,
         on_vt11_ui_config_changed: Callable[[Vt11UiConfig], None],
+        vision_processing_scope: ProcessingScope,
+        on_vision_processing_scope_changed: Callable[[ProcessingScope], None],
         operator_input_config: OperatorInputConfig,
         on_operator_input_config_changed: Callable[[OperatorInputConfig], None],
         on_capture_input_binding: Callable[[str, int], None],
@@ -179,6 +182,7 @@ class OperatorWindow(QWidget):
         self._vt11_ui_config = vt11_ui_config
         self._on_vt11_ui_config_changed = on_vt11_ui_config_changed
         self._syncing_vt11_ui = False
+        self._on_vision_processing_scope_changed = on_vision_processing_scope_changed
         self._operator_input_config = operator_input_config
         self._on_operator_input_config_changed = on_operator_input_config_changed
         self._on_capture_input_binding = on_capture_input_binding
@@ -242,7 +246,7 @@ class OperatorWindow(QWidget):
         self._build_motion_limits_controls(stm32_config)
         self._build_tracking_controls(tracking_control_config, aiming_config)
         self._build_visualization_controls(tracking_visualization_config)
-        self._build_detector_controls()
+        self._build_detector_controls(vision_processing_scope)
         self._build_vt11_controls(vt11_ui_config)
         self._build_input_controls(operator_input_config)
         self._build_diagnostics_controls()
@@ -436,7 +440,21 @@ class OperatorWindow(QWidget):
             self._apply_tracking_visualization
         )
 
-    def _build_detector_controls(self) -> None:
+    def _build_detector_controls(self, processing_scope: ProcessingScope) -> None:
+        self.detector_main_camera_only_checkbox = QCheckBox(
+            "Запускать детектор только на большой камере"
+        )
+        self.detector_main_camera_only_checkbox.setChecked(
+            processing_scope is ProcessingScope.MAIN_ONLY
+        )
+        self.detector_main_camera_only_checkbox.setToolTip(
+            "При включении тяжёлая обработка Vision работает только для "
+            "камеры, которая показана в большом окне. Видео на остальных "
+            "камерах продолжает обновляться."
+        )
+        self.detector_main_camera_only_checkbox.stateChanged.connect(
+            self._apply_vision_processing_scope
+        )
         self.detector_controls: dict[CameraRole, dict[str, object]] = {}
         for camera in _CAMERA_ORDER:
             selection = self._vision_processor_selections.get(camera)
@@ -486,6 +504,14 @@ class OperatorWindow(QWidget):
                 "apply": apply_button,
                 "status": status,
             }
+
+    def _apply_vision_processing_scope(self, _state: int = 0) -> None:
+        scope = (
+            ProcessingScope.MAIN_ONLY
+            if self.detector_main_camera_only_checkbox.isChecked()
+            else ProcessingScope.MAIN_AND_PREVIEW
+        )
+        self._on_vision_processing_scope_changed(scope)
 
     @staticmethod
     def _populate_profile_combo(
@@ -925,6 +951,13 @@ class OperatorWindow(QWidget):
             detector_layout.addWidget(controls["profile"], row, 2)
             detector_layout.addWidget(controls["apply"], row, 3)
             detector_layout.addWidget(controls["status"], row, 4)
+        detector_layout.addWidget(
+            self.detector_main_camera_only_checkbox,
+            len(_CAMERA_ORDER) + 1,
+            0,
+            1,
+            5,
+        )
         layout.addWidget(detector_group)
 
         vt11_selection_group = QGroupBox("VT11 — выбор цели")

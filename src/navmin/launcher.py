@@ -422,6 +422,12 @@ def run_loaded_application(
         apply_motion_limits_tuning = ui.apply_motion_limits_tuning
         apply_tracking_control_tuning = ui.apply_tracking_control_tuning
         apply_vision_processor_selection = ui.apply_vision_processor_selection
+        runtime_apply_vision_processing_scope = getattr(
+            ui,
+            "apply_vision_processing_scope",
+            lambda _scope, _main_camera: None,
+        )
+        apply_vision_processing_scope = runtime_apply_vision_processing_scope
         if inputs.source_paths is not None:
             config_path = inputs.source_paths.config
 
@@ -513,11 +519,24 @@ def run_loaded_application(
                     raise RuntimeError("Vision processor selection is unavailable")
                 ui.apply_vision_processor_selection(camera, selection)
 
+            def persist_and_apply_vision_processing_scope(scope, main_camera):
+                persist_candidate(
+                    lambda current: replace(
+                        current,
+                        vision=replace(
+                            current.vision,
+                            processing_scope=scope,
+                        ),
+                    )
+                )
+                runtime_apply_vision_processing_scope(scope, main_camera)
+
             apply_aiming_tuning = persist_and_apply_aiming
             apply_pid_tuning = persist_and_apply_pid
             apply_motion_limits_tuning = persist_and_apply_motion_limits
             apply_tracking_control_tuning = persist_and_apply_tracking_control
             apply_vision_processor_selection = persist_and_apply_vision_processor
+            apply_vision_processing_scope = persist_and_apply_vision_processing_scope
 
         return ui_runner(
             mediator=ui.mediator,
@@ -556,6 +575,12 @@ def run_loaded_application(
             ui_config=ui.ui_config,
             persist_ui_config=persist_ui_config,
             apply_vt11_ui_config=getattr(ui, "apply_vt11_ui_config", None),
+            vision_processing_scope=getattr(
+                ui,
+                "vision_processing_scope",
+                inputs.config.vision.processing_scope,
+            ),
+            apply_vision_processing_scope=apply_vision_processing_scope,
             vision_processor_selections=ui.vision_processor_selections,
             apply_vision_processor_selection=apply_vision_processor_selection,
             recording_runtime=getattr(ui, "recording_runtime", None),
