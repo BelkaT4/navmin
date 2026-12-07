@@ -24,6 +24,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from navmin.backlash_calibration import BacklashCalibrationRuntime
+from navmin.backlash_runtime import BacklashCalibrationState
 from navmin.concurrency import LatestValue
 from navmin.config.models import (
     AimingConfig,
@@ -81,6 +83,7 @@ from navmin.vision.focus_feedback import (
 )
 from navmin.vision.processor import VisionProcessorSelection, VisionTrackingDiagnostics
 
+from .backlash_calibration_window import BacklashCalibrationWindow
 from .bridge import CameraUiBinding, UiStatePump
 from .imu_window import ImuWindow
 from .input_runtime import OperatorInputRuntime, OperatorInputSnapshot
@@ -218,6 +221,11 @@ class MainWindow(QMainWindow):
         ) = None,
         start_video_latency_calibration: Callable[[], bool] | None = None,
         cancel_video_latency_calibration: Callable[[], None] | None = None,
+        backlash_calibration_runtime: BacklashCalibrationRuntime | None = None,
+        backlash_calibration_states: LatestValue[BacklashCalibrationState] | None = None,
+        start_backlash_calibration: Callable[[float], bool] | None = None,
+        cancel_backlash_calibration: Callable[[str], None] | None = None,
+        backlash_max_test_angle_deg: float | None = None,
         persist_tracking_visualization: (
             Callable[[TrackingVisualizationConfig], None] | None
         ) = None,
@@ -519,6 +527,27 @@ class MainWindow(QMainWindow):
                 start_calibration=start_video_latency_calibration,
                 cancel_calibration=cancel_video_latency_calibration,
             )
+        self.backlash_calibration_window: BacklashCalibrationWindow | None = None
+        if (
+            backlash_calibration_runtime is not None
+            and backlash_calibration_states is not None
+            and start_backlash_calibration is not None
+            and cancel_backlash_calibration is not None
+            and backlash_max_test_angle_deg is not None
+        ):
+            self.backlash_calibration_window = BacklashCalibrationWindow(
+                owner=self,
+                runtime=backlash_calibration_runtime,
+                states=backlash_calibration_states,
+                start_calibration=start_backlash_calibration,
+                cancel_calibration=cancel_backlash_calibration,
+                max_test_angle_deg=backlash_max_test_angle_deg,
+                motion_calibration_active=lambda: (
+                    self.motion_calibration_window is not None
+                    and self.motion_calibration_window.calibration_active
+                ),
+                start_timer=start_timer,
+            )
 
         self.operator_window = OperatorWindow(
             owner=self,
@@ -583,6 +612,11 @@ class MainWindow(QMainWindow):
                 if self.video_latency_calibration_window is not None
                 else None
             ),
+            on_show_backlash_calibration=(
+                self.show_backlash_calibration_window
+                if self.backlash_calibration_window is not None
+                else None
+            ),
         )
 
         self.operator_input_runtime = OperatorInputRuntime(
@@ -637,6 +671,8 @@ class MainWindow(QMainWindow):
             self.motion_calibration_window.close()
         if self.video_latency_calibration_window is not None:
             self.video_latency_calibration_window.close()
+        if self.backlash_calibration_window is not None:
+            self.backlash_calibration_window.close()
         self.imu_window.close()
         self.operator_window.close()
         super().closeEvent(event)
@@ -671,6 +707,14 @@ class MainWindow(QMainWindow):
 
     def show_video_latency_calibration_window(self) -> None:
         window = self.video_latency_calibration_window
+        if window is None:
+            return
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def show_backlash_calibration_window(self) -> None:
+        window = self.backlash_calibration_window
         if window is None:
             return
         window.show()

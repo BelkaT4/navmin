@@ -69,12 +69,17 @@ class _CalibrationKind(Enum):
     BEGIN = "begin"
     SET_Y_VELOCITY = "set_y_velocity"
     END = "end"
+    BEGIN_BACKLASH = "begin_backlash"
+    MOVE_RELATIVE_BACKLASH = "move_relative_backlash"
+    END_BACKLASH = "end_backlash"
+    ABORT_BACKLASH = "abort_backlash"
 
 
 @dataclass(frozen=True)
 class _CalibrationIntent:
     kind: _CalibrationKind
     rate_y_deg_s: float = 0.0
+    move_relative: MoveRelativeCommand | None = None
 
 
 @dataclass(frozen=True)
@@ -183,6 +188,8 @@ class TurretWorker:
         self._calibration_mailbox: deque[_CalibrationIntent] = deque()
         self._video_latency_calibration_requested = False
         self._video_latency_calibration_active = False
+        self._backlash_calibration_requested = False
+        self._backlash_calibration_active = False
         self._last_motion_revision = 0
         self._last_operator_motion_revision = 0
         self._last_operator_input_publish_ns: int | None = None
@@ -216,6 +223,15 @@ class TurretWorker:
             return (
                 self._video_latency_calibration_requested
                 or self._video_latency_calibration_active
+            )
+
+    @property
+    def backlash_calibration_active(self) -> bool:
+        """Whether backlash calibration currently owns or is acquiring motion."""
+        with self._normal_ingress_lock:
+            return (
+                self._backlash_calibration_requested
+                or self._backlash_calibration_active
             )
 
     def platform_motion_snapshot(self) -> PlatformMotionSnapshot:
@@ -267,9 +283,20 @@ class TurretWorker:
         if not isinstance(sample, OperatorMotionSample):
             raise TypeError("sample must be OperatorMotionSample")
         # Operator input is current state, not a discrete motion command. Keep the
-        # newest sample even while normal ingress is temporarily owned by recovery
-        # or calibration; it is not acted on until ingress reopens.
+        # newest sample across recovery/video-latency ownership, but never queue
+        # manual motion behind backlash calibration: nonzero input aborts that
+        # calibration and the triggering sample is deliberately dropped.
         with self._normal_ingress_lock:
+            if self._backlash_ownership_held_locked():
+                if sample.enabled and (
+                    sample.velocity_x_deg_s != 0.0
+                    or sample.velocity_y_deg_s != 0.0
+                ):
+                    self._queue_backlash_abort_locked()
+                    _LOGGER.warning(
+                        "Backlash calibration aborted by manual operator motion"
+                    )
+                return
             self._last_operator_input_publish_ns = time.monotonic_ns()
             self._operator_motion_inputs.publish(sample)
 
@@ -294,6 +321,10 @@ class TurretWorker:
         if not isinstance(mode, TurretControlMode):
             raise TypeError("mode must be TurretControlMode")
         with self._normal_ingress_lock:
+            if self._backlash_ownership_held_locked():
+                self._queue_backlash_abort_locked()
+                self._control_mailbox.append(_ControlIntent(_ControlKind.SET_MODE, mode))
+                return True
             if not self._normal_ingress_open:
                 return False
             self._control_mailbox.append(_ControlIntent(_ControlKind.SET_MODE, mode))
@@ -301,6 +332,9 @@ class TurretWorker:
 
     def stop_motion(self) -> bool:
         with self._normal_ingress_lock:
+            if self._backlash_ownership_held_locked():
+                self._queue_backlash_abort_locked()
+                return True
             if not self._normal_ingress_open:
                 return False
             self._control_mailbox.append(_ControlIntent(_ControlKind.STOP_MOTION))
@@ -315,6 +349,10 @@ class TurretWorker:
 
     def motor_off(self) -> bool:
         with self._normal_ingress_lock:
+            if self._backlash_ownership_held_locked():
+                self._queue_backlash_abort_locked()
+                self._control_mailbox.append(_ControlIntent(_ControlKind.MOTOR_OFF))
+                return True
             if not self._normal_ingress_open:
                 return False
             self._control_mailbox.append(_ControlIntent(_ControlKind.MOTOR_OFF))
@@ -343,6 +381,8 @@ class TurretWorker:
                 not self._normal_ingress_open
                 or self._video_latency_calibration_requested
                 or self._video_latency_calibration_active
+                or self._backlash_calibration_requested
+                or self._backlash_calibration_active
             ):
                 return False
             self._video_latency_calibration_requested = True
@@ -393,6 +433,90 @@ class TurretWorker:
                 return False
             self._calibration_mailbox.append(_CalibrationIntent(_CalibrationKind.END))
             return True
+
+    def begin_backlash_calibration(self) -> bool:
+        """Reserve relative-motion ownership for automatic backlash calibration."""
+        state = self.current_state
+        if (
+            state.connection_state is not TurretConnectionState.READY
+            or state.motor_state is not MotorState.ON
+            or state.control_mode is not TurretControlMode.RELATIVE
+        ):
+            return False
+        with self._normal_ingress_lock:
+            if (
+                not self._normal_ingress_open
+                or self._video_latency_calibration_requested
+                or self._video_latency_calibration_active
+                or self._backlash_calibration_requested
+                or self._backlash_calibration_active
+            ):
+                return False
+            self._backlash_calibration_requested = True
+            self._normal_ingress_open = False
+            self._motion_inputs.invalidate()
+            self._last_motion_revision = self._motion_inputs.snapshot().revision
+            self._operator_motion_inputs.invalidate()
+            self._last_operator_motion_revision = (
+                self._operator_motion_inputs.snapshot().revision
+            )
+            self._control_mailbox.clear()
+            self._calibration_mailbox.append(
+                _CalibrationIntent(_CalibrationKind.BEGIN_BACKLASH)
+            )
+            return True
+
+    def submit_backlash_calibration_move(
+        self, command: MoveRelativeCommand
+    ) -> bool:
+        """Queue one calibration-owned relative move while normal ingress is closed."""
+        if not isinstance(command, MoveRelativeCommand):
+            raise TypeError("command must be MoveRelativeCommand")
+        with self._normal_ingress_lock:
+            if not self._backlash_ownership_held_locked():
+                return False
+            if self._has_backlash_abort_queued_locked():
+                return False
+            self._calibration_mailbox.append(
+                _CalibrationIntent(
+                    _CalibrationKind.MOVE_RELATIVE_BACKLASH,
+                    move_relative=command,
+                )
+            )
+            return True
+
+    def end_backlash_calibration(self) -> bool:
+        """Stop motion and release successful backlash-calibration ownership."""
+        with self._normal_ingress_lock:
+            if not self._backlash_ownership_held_locked():
+                return False
+            self._calibration_mailbox.append(
+                _CalibrationIntent(_CalibrationKind.END_BACKLASH)
+            )
+            return True
+
+    def abort_backlash_calibration(self) -> bool:
+        """Request a fail-safe stop and release of backlash-calibration ownership."""
+        with self._normal_ingress_lock:
+            if not self._backlash_ownership_held_locked():
+                return False
+            self._queue_backlash_abort_locked()
+            return True
+
+    def _backlash_ownership_held_locked(self) -> bool:
+        return self._backlash_calibration_requested or self._backlash_calibration_active
+
+    def _has_backlash_abort_queued_locked(self) -> bool:
+        return any(
+            intent.kind is _CalibrationKind.ABORT_BACKLASH
+            for intent in self._calibration_mailbox
+        )
+
+    def _queue_backlash_abort_locked(self) -> None:
+        if not self._has_backlash_abort_queued_locked():
+            self._calibration_mailbox.appendleft(
+                _CalibrationIntent(_CalibrationKind.ABORT_BACKLASH)
+            )
 
     def submit_config_update(self, update: ConfigUpdate[TurretConfig]) -> None:
         if not isinstance(update, ConfigUpdate):
@@ -747,12 +871,50 @@ class TurretWorker:
             self._release_video_latency_calibration()
             self._publish_state(TurretConnectionState.READY)
             return
+        if intent.kind is _CalibrationKind.BEGIN_BACKLASH:
+            result = controller.stop_motion()
+            if result is not None:
+                self._handle_session_result(result)
+            with self._normal_ingress_lock:
+                self._backlash_calibration_requested = False
+                self._backlash_calibration_active = True
+            self._publish_state(TurretConnectionState.READY)
+            return
+        if intent.kind is _CalibrationKind.MOVE_RELATIVE_BACKLASH:
+            if not self._backlash_calibration_active:
+                return
+            command = intent.move_relative
+            if command is None:
+                raise RuntimeError("backlash calibration move requires command")
+            controller.submit_move_relative(command)
+            result = controller.flush_pending_motion()
+            if result is not None:
+                self._handle_session_result(result)
+            self._publish_state(TurretConnectionState.READY)
+            return
+        if intent.kind in (
+            _CalibrationKind.END_BACKLASH,
+            _CalibrationKind.ABORT_BACKLASH,
+        ):
+            result = controller.stop_motion()
+            if result is not None:
+                self._handle_session_result(result)
+            self._release_backlash_calibration()
+            self._publish_state(TurretConnectionState.READY)
+            return
         raise RuntimeError(f"unsupported calibration intent: {intent.kind}")
 
     def _release_video_latency_calibration(self) -> None:
         with self._normal_ingress_lock:
             self._video_latency_calibration_requested = False
             self._video_latency_calibration_active = False
+            self._calibration_mailbox.clear()
+            self._normal_ingress_open = self._ready
+
+    def _release_backlash_calibration(self) -> None:
+        with self._normal_ingress_lock:
+            self._backlash_calibration_requested = False
+            self._backlash_calibration_active = False
             self._calibration_mailbox.clear()
             self._normal_ingress_open = self._ready
 
@@ -926,6 +1088,8 @@ class TurretWorker:
                 self._poll_status_and_apply_pending_baud()
         if self.video_latency_calibration_active:
             self._release_video_latency_calibration()
+        if self.backlash_calibration_active:
+            self._release_backlash_calibration()
         self._publish_state(TurretConnectionState.READY)
 
     def _handle_session_result(self, result: SessionResult) -> None:
@@ -1049,6 +1213,8 @@ class TurretWorker:
             self._calibration_mailbox.clear()
             self._video_latency_calibration_requested = False
             self._video_latency_calibration_active = False
+            self._backlash_calibration_requested = False
+            self._backlash_calibration_active = False
 
     def _bind_stack(self, session: TurretSession) -> None:
         if self._hal is None or self._controller is None:

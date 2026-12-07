@@ -1790,3 +1790,36 @@ def test_shutdown_attempts_all_workers_before_raising_aggregate_error(
     monkeypatch.setattr(runtime.overview_worker, "stop", original_overview_stop)
     runtime.shutdown(timeout=1.0)
     runtime.shutdown(timeout=1.0)
+
+
+def test_backlash_controller_is_composed_only_with_real_stm32_and_enabled_imu(
+    tmp_path: Path,
+) -> None:
+    real = build_application_runtime(
+        config=_config(imu_enabled=True),
+        overview_calibration=_overview_calibration(),
+        stereo_calibration=_stereo_calibration(),
+        motion_calibration_path=tmp_path / "motion-real.json",
+        backlash_calibration_path=tmp_path / "backlash-real.json",
+    )
+    assert real.backlash_calibration_controller is not None
+    assert real.ui_dependencies.backlash_calibration_states is not None
+    assert real.ui_dependencies.start_backlash_calibration is not None
+    assert real.ui_dependencies.cancel_backlash_calibration is not None
+    assert real.ui_dependencies.backlash_calibration_runtime is real.backlash_calibration_runtime
+
+    simulated_config = replace(
+        _config(imu_enabled=True),
+        turret=replace(_config().turret, emulate_stm32=True),
+    )
+    simulated = build_application_runtime(
+        config=simulated_config,
+        overview_calibration=_overview_calibration(),
+        stereo_calibration=_stereo_calibration(),
+        motion_calibration_path=tmp_path / "motion-sim.json",
+        backlash_calibration_path=tmp_path / "backlash-sim.json",
+    )
+    assert simulated.backlash_calibration_controller is None
+    assert simulated.ui_dependencies.backlash_calibration_states is None
+    assert simulated.ui_dependencies.start_backlash_calibration is None
+    assert simulated.ui_dependencies.cancel_backlash_calibration is None

@@ -90,6 +90,7 @@ class _FakeTurret:
         self.motor_off_requests = 0
         self.emergency_requests = 0
         self.control_ingress_open = True
+        self.backlash_calibration_active = False
         self.platform_snapshot = PlatformMotionSnapshot(
             source=PlatformMotionSource.COMMAND_MODEL,
             valid=True,
@@ -681,6 +682,19 @@ def test_calibration_move_bypasses_camera_correction_and_requires_safe_state() -
     assert not mediator.submit_calibration_move(
         CameraRole.STEREO_LEFT, 1, command
     )
+
+
+def test_camera_motion_calibration_cannot_move_during_backlash_ownership() -> None:
+    mediator, turret, _ = _mediator()
+    _accept_main(mediator)
+    turret.backlash_calibration_active = True
+
+    assert not mediator.submit_calibration_move(
+        CameraRole.OVERVIEW,
+        1,
+        MoveRelativeCommand(4.0, 0.0),
+    )
+    assert turret.relative_commands == []
 
 
 def test_calibration_move_from_blocked_camera_cannot_drive_turret() -> None:

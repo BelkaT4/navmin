@@ -1802,3 +1802,175 @@ def test_operator_input_stale_timeout_stops_manual_velocity_and_requires_rearm(
         )
     finally:
         _shutdown(worker)
+
+
+def test_backlash_calibration_owns_relative_motion_and_restores_ingress() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+        history_start = len(endpoint.executed_request_history)
+
+        assert worker.begin_backlash_calibration()
+        _wait_until(lambda: worker.backlash_calibration_active)
+
+        worker.submit_move_relative(MoveRelativeCommand(9.0, 0.0))
+        assert worker.submit_backlash_calibration_move(MoveRelativeCommand(2.0, 0.0))
+        _wait_until(
+            lambda: any(
+                request.command is CommandCode.MOVE_RELATIVE
+                for request in endpoint.executed_request_history[history_start:]
+            )
+        )
+        moves = [
+            request
+            for request in endpoint.executed_request_history[history_start:]
+            if request.command is CommandCode.MOVE_RELATIVE
+        ]
+        assert len(moves) == 1
+
+        assert worker.end_backlash_calibration()
+        _wait_until(lambda: not worker.backlash_calibration_active)
+        worker.submit_move_relative(MoveRelativeCommand(1.0, 0.0))
+        _wait_until(
+            lambda: len(
+                [
+                    request
+                    for request in endpoint.executed_request_history[history_start:]
+                    if request.command is CommandCode.MOVE_RELATIVE
+                ]
+            )
+            == 2
+        )
+    finally:
+        _shutdown(worker)
+
+
+def test_manual_motion_aborts_backlash_calibration_without_replaying_input() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+        assert worker.begin_backlash_calibration()
+        _wait_until(lambda: worker.backlash_calibration_active)
+        history_start = len(endpoint.executed_request_history)
+
+        worker.submit_operator_motion(
+            OperatorMotionSample(True, OperatorControlMode.TRIM, 5.0, 0.0, 123)
+        )
+        _wait_until(lambda: not worker.backlash_calibration_active)
+
+        velocity_payloads = [
+            request.payload
+            for request in endpoint.executed_request_history[history_start:]
+            if request.command is CommandCode.SET_VELOCITY
+            and isinstance(request.payload, SetVelocityPayload)
+        ]
+        assert all(payload.velocity_x_steps_s == 0 for payload in velocity_payloads)
+    finally:
+        _shutdown(worker)
+
+
+def test_motor_off_aborts_backlash_calibration_before_power_off() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+        assert worker.begin_backlash_calibration()
+        _wait_until(lambda: worker.backlash_calibration_active)
+
+        assert worker.motor_off()
+        _wait_until(lambda: not worker.backlash_calibration_active)
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.OFF)
+    finally:
+        _shutdown(worker)
+
+
+def test_mode_change_aborts_backlash_calibration_before_switching_mode() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+        assert worker.begin_backlash_calibration()
+        _wait_until(lambda: worker.backlash_calibration_active)
+
+        assert worker.set_control_mode(TurretControlMode.TRACKING)
+        _wait_until(lambda: not worker.backlash_calibration_active)
+        _wait_until(
+            lambda: worker.current_state.control_mode is TurretControlMode.TRACKING
+        )
+    finally:
+        _shutdown(worker)
+
+
+def test_emergency_aborts_backlash_calibration() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+        assert worker.begin_backlash_calibration()
+        _wait_until(lambda: worker.backlash_calibration_active)
+
+        worker.request_emergency()
+        _wait_until(lambda: not worker.backlash_calibration_active)
+        assert any(
+            request.command is CommandCode.EMERGENCY_STOP
+            for request in endpoint.executed_request_history
+        )
+    finally:
+        _shutdown(worker)
+
+
+def test_stop_motion_aborts_backlash_calibration() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+        assert worker.begin_backlash_calibration()
+        _wait_until(lambda: worker.backlash_calibration_active)
+
+        assert worker.stop_motion()
+        _wait_until(lambda: not worker.backlash_calibration_active)
+        assert worker.current_state.motor_state is MotorState.ON
+        assert worker.current_state.control_mode is TurretControlMode.RELATIVE
+    finally:
+        _shutdown(worker)
+
+
+def test_worker_shutdown_revokes_backlash_calibration_ownership() -> None:
+    worker = TurretWorker(_config())
+    worker.start()
+    _wait_state(worker, TurretConnectionState.READY)
+    assert worker.motor_on()
+    _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+    assert worker.begin_backlash_calibration()
+    _wait_until(lambda: worker.backlash_calibration_active)
+
+    worker.shutdown()
+
+    assert not worker.backlash_calibration_active
+    assert worker.current_state.connection_state is TurretConnectionState.DISCONNECTED

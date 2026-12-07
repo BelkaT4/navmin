@@ -9,6 +9,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 
+from navmin.backlash_calibration import (
+    BacklashCalibrationRuntime,
+    recommended_max_test_angle_deg,
+)
+from navmin.backlash_runtime import (
+    BacklashCalibrationController,
+    BacklashCalibrationState,
+)
 from navmin.calibration import (
     OverviewCalibration,
     StereoCalibration,
@@ -110,6 +118,7 @@ _STEREO_DISTANCE_COMPONENT = "Stereo Distance Worker"
 _STEREO_DIAGNOSTICS_COMPONENT = "Stereo Diagnostics Reporter"
 _TURRET_COMPONENT = "TurretWorker"
 _IMU_COMPONENT = "IMU Runtime"
+_BACKLASH_CALIBRATION_COMPONENT = "Backlash Calibration Controller"
 
 
 def _runtime_camera_corrector(
@@ -228,6 +237,11 @@ class UiRuntimeDependencies:
     ) = None
     start_video_latency_calibration: Callable[[], bool] | None = None
     cancel_video_latency_calibration: Callable[[], None] | None = None
+    backlash_calibration_runtime: BacklashCalibrationRuntime | None = None
+    backlash_calibration_states: LatestValue[BacklashCalibrationState] | None = None
+    start_backlash_calibration: Callable[[float], bool] | None = None
+    cancel_backlash_calibration: Callable[[str], None] | None = None
+    backlash_max_test_angle_deg: float | None = None
 
 
 @dataclass(frozen=True)
@@ -266,6 +280,8 @@ class ApplicationRuntime:
         focus_feedback_runtime: FocusFeedbackRuntime,
         focus_buzzer_transport: FocusBuzzerTransport,
         imu_runtime: ImuRuntime | None,
+        backlash_calibration_runtime: BacklashCalibrationRuntime,
+        backlash_calibration_controller: BacklashCalibrationController | None,
         turret_worker: TurretWorker,
         mediator: Mediator,
         camera_stale_timeout_ms: int,
@@ -308,6 +324,8 @@ class ApplicationRuntime:
             raise TypeError("focus_buzzer_transport must be FocusBuzzerTransport")
         self.focus_buzzer_transport = focus_buzzer_transport
         self.imu_runtime = imu_runtime
+        self.backlash_calibration_runtime = backlash_calibration_runtime
+        self.backlash_calibration_controller = backlash_calibration_controller
         self.turret_worker = turret_worker
         self.mediator = mediator
         self.recording_runtime = recording_runtime or RecordingRuntime(Path("recordings"))
@@ -436,6 +454,25 @@ class ApplicationRuntime:
                 self.cancel_video_latency_calibration
                 if calibration_available
                 else None
+            ),
+            backlash_calibration_runtime=self.backlash_calibration_runtime,
+            backlash_calibration_states=(
+                None
+                if self.backlash_calibration_controller is None
+                else self.backlash_calibration_controller.state_updates
+            ),
+            start_backlash_calibration=(
+                None
+                if self.backlash_calibration_controller is None
+                else self.backlash_calibration_controller.begin
+            ),
+            cancel_backlash_calibration=(
+                None
+                if self.backlash_calibration_controller is None
+                else self.backlash_calibration_controller.cancel
+            ),
+            backlash_max_test_angle_deg=recommended_max_test_angle_deg(
+                turret_config.axes
             ),
         )
         self._active_components: set[str] = set()
@@ -936,6 +973,9 @@ class ApplicationRuntime:
             if self.imu_runtime is not None:
                 self.imu_runtime.start()
                 self._active_components.add(_IMU_COMPONENT)
+            if self.backlash_calibration_controller is not None:
+                self.backlash_calibration_controller.start()
+                self._active_components.add(_BACKLASH_CALIBRATION_COMPONENT)
             self.overview_worker.start()
             self._active_components.add(_OVERVIEW_COMPONENT)
             self.stereo_left_worker.start()
@@ -980,6 +1020,12 @@ class ApplicationRuntime:
         if not self._start_attempted:
             self._start_attempted = True
 
+        if (
+            self.backlash_calibration_controller is not None
+            and self.backlash_calibration_controller.active
+        ):
+            self.backlash_calibration_controller.cancel("остановка приложения")
+
         try:
             self.video_latency_calibration_runtime.shutdown(timeout)
         except RuntimeError as error:
@@ -1021,6 +1067,10 @@ class ApplicationRuntime:
     ) -> tuple[ApplicationShutdownFailure, ...]:
         failures: list[ApplicationShutdownFailure] = []
         ordered = (
+            (
+                _BACKLASH_CALIBRATION_COMPONENT,
+                self.backlash_calibration_controller,
+            ),
             (_STEREO_DIAGNOSTICS_COMPONENT, self.stereo_diagnostics_reporter),
             (_STEREO_RIGHT_COMPONENT, self.stereo_right_worker),
             (_STEREO_LEFT_COMPONENT, self.stereo_left_worker),
@@ -1083,6 +1133,7 @@ def build_application_runtime(
     imu_calibration: ImuCalibration | None = None,
     factories: ApplicationFactories | None = None,
     motion_calibration_path: Path = Path("config/calibration/motion.json"),
+    backlash_calibration_path: Path = Path("config/calibration/backlash.json"),
     camera_motion_control_roles: frozenset[CameraRole] | None = None,
 ) -> ApplicationRuntime:
     """Compose the production NavMin runtime from already-loaded typed inputs."""
@@ -1204,6 +1255,19 @@ def build_application_runtime(
             CameraRole.STEREO_RIGHT: calibration_identity(stereo_calibration),
         },
     )
+    backlash_calibration_runtime = BacklashCalibrationRuntime.load(
+        path=backlash_calibration_path,
+        axes=config.turret.axes,
+    )
+    backlash_calibration_controller = None
+    if imu_runtime is not None and not config.turret.emulate_stm32:
+        backlash_calibration_controller = BacklashCalibrationController(
+            runtime=backlash_calibration_runtime,
+            axes=config.turret.axes,
+            imu_states=imu_runtime.state_updates,
+            imu_controls=imu_runtime,
+            turret=turret_worker,
+        )
     target_controls = {
         CameraRole.OVERVIEW: overview_worker.pipeline.target_control,
         CameraRole.STEREO_LEFT: stereo_left_worker.pipeline.target_control,
@@ -1306,6 +1370,8 @@ def build_application_runtime(
         focus_feedback_runtime=focus_feedback_runtime,
         focus_buzzer_transport=focus_buzzer_transport,
         imu_runtime=imu_runtime,
+        backlash_calibration_runtime=backlash_calibration_runtime,
+        backlash_calibration_controller=backlash_calibration_controller,
         turret_worker=turret_worker,
         mediator=mediator,
         camera_stale_timeout_ms=config.vision.camera_stale_timeout_ms,

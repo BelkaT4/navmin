@@ -6,6 +6,8 @@ from collections.abc import Callable, Mapping, Sequence
 
 from PyQt6.QtWidgets import QApplication
 
+from navmin.backlash_calibration import BacklashCalibrationRuntime
+from navmin.backlash_runtime import BacklashCalibrationState
 from navmin.concurrency import LatestValue
 from navmin.config.models import (
     AimingConfig,
@@ -81,6 +83,11 @@ def run_ui(
     ) = None,
     start_video_latency_calibration: Callable[[], bool] | None = None,
     cancel_video_latency_calibration: Callable[[], None] | None = None,
+    backlash_calibration_runtime: BacklashCalibrationRuntime | None = None,
+    backlash_calibration_states: LatestValue[BacklashCalibrationState] | None = None,
+    start_backlash_calibration: Callable[[float], bool] | None = None,
+    cancel_backlash_calibration: Callable[[str], None] | None = None,
+    backlash_max_test_angle_deg: float | None = None,
     persist_tracking_visualization: (
         Callable[[TrackingVisualizationConfig], None] | None
     ) = None,
@@ -130,6 +137,11 @@ def run_ui(
         video_latency_calibration_states=video_latency_calibration_states,
         start_video_latency_calibration=start_video_latency_calibration,
         cancel_video_latency_calibration=cancel_video_latency_calibration,
+        backlash_calibration_runtime=backlash_calibration_runtime,
+        backlash_calibration_states=backlash_calibration_states,
+        start_backlash_calibration=start_backlash_calibration,
+        cancel_backlash_calibration=cancel_backlash_calibration,
+        backlash_max_test_angle_deg=backlash_max_test_angle_deg,
         persist_tracking_visualization=persist_tracking_visualization,
         imu_states=imu_states,
         imu_controls=imu_controls,

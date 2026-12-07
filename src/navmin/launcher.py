@@ -607,6 +607,21 @@ def run_loaded_application(
             cancel_video_latency_calibration=getattr(
                 ui, "cancel_video_latency_calibration", None
             ),
+            backlash_calibration_runtime=getattr(
+                ui, "backlash_calibration_runtime", None
+            ),
+            backlash_calibration_states=getattr(
+                ui, "backlash_calibration_states", None
+            ),
+            start_backlash_calibration=getattr(
+                ui, "start_backlash_calibration", None
+            ),
+            cancel_backlash_calibration=getattr(
+                ui, "cancel_backlash_calibration", None
+            ),
+            backlash_max_test_angle_deg=getattr(
+                ui, "backlash_max_test_angle_deg", None
+            ),
             persist_tracking_visualization=persist_tracking_visualization,
             show_diagnostic_clock=show_diagnostic_clock,
             argv=qt_argv,

@@ -18,6 +18,11 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QDoubleSpinBox, QMessageBox, QScrollArea
 
 import navmin.ui.motion_calibration_window as motion_calibration_window_module
+from navmin.backlash_calibration import BacklashCalibrationRuntime
+from navmin.backlash_runtime import (
+    BacklashCalibrationPhase,
+    BacklashCalibrationState,
+)
 from navmin.calibration import load_stereo_calibration, stereo_camera_models
 from navmin.concurrency import (
     CameraSessionBarrierChannel,
@@ -522,6 +527,11 @@ def _window(
     motion_calibration_runtime: MotionCalibrationRuntime | None = None,
     begin_motion_calibration_profile: Callable[[MotionProfile], None] | None = None,
     restore_motion_calibration_profile: Callable[[], None] | None = None,
+    backlash_calibration_runtime: BacklashCalibrationRuntime | None = None,
+    backlash_calibration_states: LatestValue[BacklashCalibrationState] | None = None,
+    start_backlash_calibration: Callable[[float], bool] | None = None,
+    cancel_backlash_calibration: Callable[[str], None] | None = None,
+    backlash_max_test_angle_deg: float | None = None,
     camera_motion_control_roles: frozenset[CameraRole] | None = None,
 ) -> tuple[
     MainWindow,
@@ -603,6 +613,11 @@ def _window(
         motion_calibration_runtime=motion_calibration_runtime,
         begin_motion_calibration_profile=begin_motion_calibration_profile,
         restore_motion_calibration_profile=restore_motion_calibration_profile,
+        backlash_calibration_runtime=backlash_calibration_runtime,
+        backlash_calibration_states=backlash_calibration_states,
+        start_backlash_calibration=start_backlash_calibration,
+        cancel_backlash_calibration=cancel_backlash_calibration,
+        backlash_max_test_angle_deg=backlash_max_test_angle_deg,
         imu_states=imu_states,
         imu_controls=imu_controls,
         clock_ns=clock or _Clock(),
@@ -5077,3 +5092,73 @@ def test_recording_control_prediction_uses_control_camera_model(
     assert window._recording_pending.control_prediction is not None
     window._stop_recording()
     window.close()
+
+
+def test_backlash_calibration_ui_starts_and_cancels_backend(
+    qt_application: QApplication,
+    tmp_path: Path,
+) -> None:
+    defaults = load_config(
+        Path(__file__).resolve().parents[1] / "config" / "defaults" / "navmin.json"
+    )
+    runtime = BacklashCalibrationRuntime.load(
+        path=tmp_path / "backlash.json",
+        axes=defaults.turret.axes,
+    )
+    states: LatestValue[BacklashCalibrationState] = LatestValue()
+    states.publish(
+        BacklashCalibrationState(
+            phase=BacklashCalibrationPhase.IDLE,
+            active=False,
+            message="Калибровка люфта не запущена.",
+        )
+    )
+    starts: list[float] = []
+    cancels: list[str] = []
+
+    def start(angle: float) -> bool:
+        starts.append(angle)
+        states.publish(
+            BacklashCalibrationState(
+                phase=BacklashCalibrationPhase.GYRO_BIAS,
+                active=True,
+                message="GY-85 bias",
+            )
+        )
+        return True
+
+    def cancel(reason: str) -> None:
+        cancels.append(reason)
+        states.publish(
+            BacklashCalibrationState(
+                phase=BacklashCalibrationPhase.CANCELLED,
+                active=False,
+                message=reason,
+                failure_reason=reason,
+            )
+        )
+
+    window, *_ = _window(
+        qt_application,
+        backlash_calibration_runtime=runtime,
+        backlash_calibration_states=states,
+        start_backlash_calibration=start,
+        cancel_backlash_calibration=cancel,
+        backlash_max_test_angle_deg=10.0,
+    )
+    assert window.backlash_calibration_window is not None
+    assert window.operator_window.backlash_calibration_button.isEnabled()
+
+    window.show_backlash_calibration_window()
+    calibration = window.backlash_calibration_window
+    calibration.start_button.click()
+    calibration.refresh_state()
+    assert starts == [pytest.approx(5.0)]
+    assert calibration.calibration_active
+    assert not calibration.start_button.isEnabled()
+    assert calibration.cancel_button.isEnabled()
+
+    calibration.cancel_button.click()
+    calibration.refresh_state()
+    assert cancels == ["остановлено оператором"]
+    assert not calibration.calibration_active

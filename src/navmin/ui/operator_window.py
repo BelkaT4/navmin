@@ -151,6 +151,7 @@ class OperatorWindow(QWidget):
         ),
         on_show_motion_calibration: Callable[[], None] | None = None,
         on_show_video_latency_calibration: Callable[[], None] | None = None,
+        on_show_backlash_calibration: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(owner, Qt.WindowType.Tool)
         self._on_toggle_fullscreen = on_toggle_fullscreen
@@ -207,6 +208,7 @@ class OperatorWindow(QWidget):
         self._available_cameras = set(available_cameras)
         self._on_show_motion_calibration = on_show_motion_calibration
         self._on_show_video_latency_calibration = on_show_video_latency_calibration
+        self._on_show_backlash_calibration = on_show_backlash_calibration
         self._syncing_tracking_visualization = False
 
         self.setWindowTitle("NavMin — настройки")
@@ -819,6 +821,16 @@ class OperatorWindow(QWidget):
             self.video_latency_calibration_button.clicked.connect(
                 self._on_show_video_latency_calibration
             )
+        self.backlash_calibration_button = QPushButton(
+            "АВТОМАТИЧЕСКАЯ КАЛИБРОВКА ЛЮФТА"
+        )
+        self.backlash_calibration_button.setEnabled(
+            self._on_show_backlash_calibration is not None
+        )
+        if self._on_show_backlash_calibration is not None:
+            self.backlash_calibration_button.clicked.connect(
+                self._on_show_backlash_calibration
+            )
         self.fullscreen_button = QPushButton()
         self.fullscreen_button.clicked.connect(self._on_toggle_fullscreen)
         self.exit_button = QPushButton("Выход")
@@ -1079,7 +1091,15 @@ class OperatorWindow(QWidget):
         layout.addWidget(self.control_hfov_group)
 
         layout.addWidget(self.motion_calibration_button)
+        layout.addWidget(self.backlash_calibration_button)
         layout.addWidget(self.video_latency_calibration_button)
+        if self._on_show_backlash_calibration is None:
+            note = QLabel(
+                "Автоматическая калибровка люфта доступна только при включённом "
+                "GY-85 и реальном STM32."
+            )
+            note.setWordWrap(True)
+            layout.addWidget(note)
         if self._on_show_video_latency_calibration is None:
             note = QLabel(
                 "Калибровка задержки видео доступна только с "
