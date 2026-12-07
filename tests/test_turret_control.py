@@ -29,7 +29,7 @@ from navmin.contracts import (
     TurretControlMode,
 )
 from navmin.logging_setup import session_file_logging
-from navmin.turret.controller import TurretController
+from navmin.turret.controller import TrackingBacklashAxisInput, TurretController
 from navmin.turret.hal import (
     RelativeMoveLimitError,
     TurretHal,
@@ -214,6 +214,29 @@ def _enter_tracking_off(
     controller.motor_off()
     controller.set_control_mode(TurretControlMode.TRACKING)
     transport.raw_write_history.clear()
+
+
+def _enter_tracking_on(
+    controller: TurretController, transport: FakeTransport
+) -> None:
+    controller.motor_on()
+    controller.set_control_mode(TurretControlMode.TRACKING)
+    transport.raw_write_history.clear()
+
+
+def _backlash_axis(
+    *,
+    positive_to_negative_s: float = 0.5,
+    negative_to_positive_s: float = 0.5,
+    direction: int = 0,
+    redirected_timestamp_s: float | None = None,
+) -> TrackingBacklashAxisInput:
+    return TrackingBacklashAxisInput(
+        positive_to_negative_delay_s=positive_to_negative_s,
+        negative_to_positive_delay_s=negative_to_positive_s,
+        motion_direction=direction,
+        motion_redirected_timestamp_s=redirected_timestamp_s,
+    )
 
 
 def test_hal_signed_conversion_inverts_direction_but_not_unsigned_magnitudes() -> None:
@@ -528,6 +551,28 @@ def test_axis_pid_first_sample_is_p_only_and_next_sample_uses_real_dt() -> None:
     assert pid.i_term == 0.0
     assert pid.step(2.0, now_s=2.5) == pytest.approx(5.0)
     assert pid.i_term == pytest.approx(1.0)
+
+
+def test_axis_pid_can_hold_integrator_without_changing_other_terms() -> None:
+    pid = AxisPid(PidGains(1.0, 1.0, 1.0), output_limit=10.0)
+
+    assert pid.step(1.0, now_s=0.0, feed_forward=0.5) == pytest.approx(1.5)
+    assert pid.step(
+        2.0,
+        now_s=1.0,
+        feed_forward=0.5,
+        integrate=False,
+    ) == pytest.approx(3.5)
+    assert pid.i_term == 0.0
+    assert pid.last_step is not None
+    assert not pid.last_step.integrator_updated
+    assert not pid.last_step.anti_windup_active
+    assert pid.last_step.p_term == pytest.approx(2.0)
+    assert pid.last_step.d_term == pytest.approx(1.0)
+    assert pid.last_step.feed_forward == pytest.approx(0.5)
+
+    assert pid.step(2.0, now_s=2.0, feed_forward=0.5) == pytest.approx(4.5)
+    assert pid.i_term == pytest.approx(2.0)
 
 
 def test_axis_pid_conditional_anti_windup_and_integral_limit() -> None:
@@ -918,6 +963,373 @@ def test_controller_tracking_pending_is_latest_and_revision_processed_once() -> 
     assert len(transport.raw_write_history) == 1
     assert decode_request(transport.raw_write_history[0]).command is CommandCode.SET_VELOCITY
     assert controller.last_processed_revision == 2
+
+
+def test_tracking_backlash_reversal_sends_new_direction_and_holds_integrator() -> None:
+    config = _config(
+        kp_x=1.0,
+        ki_x=1.0,
+        kd_x=0.0,
+        kp_y=0.0,
+        ki_y=0.0,
+        kd_y=0.0,
+        acceleration_x=10.0,
+        watchdog_ms=2000,
+    )
+    controller, _, _, transport, clock = _stack(config)
+    _enter_tracking_on(controller, transport)
+    controller.update_tracking_backlash_inputs(
+        x=_backlash_axis(direction=1, redirected_timestamp_s=1.0),
+        y=None,
+    )
+    target = _target()
+
+    controller.submit_tracking_control(1, _tracking_error(target, 1.0))
+    assert controller.flush_pending_motion() is not None
+    clock.now = 0.1
+    controller.submit_tracking_control(2, _tracking_error(target, 1.0))
+    assert controller.flush_pending_motion() is not None
+    before = controller.pid_x.i_term
+    assert before == pytest.approx(0.1)
+
+    clock.now = 0.2
+    controller.submit_tracking_control(3, _tracking_error(target, -1.0))
+
+    pending = controller.pending_motion
+    assert isinstance(pending, AxisVelocitySetpoint)
+    assert pending.velocity_x_deg_s < 0.0
+    assert controller.pid_x.i_term == before
+    assert controller.pid_x.last_step is not None
+    assert not controller.pid_x.last_step.integrator_updated
+    assert controller.flush_pending_motion() is not None
+
+
+def test_tracking_backlash_hold_is_axis_specific_and_requires_matching_redirect() -> None:
+    config = _config(
+        kp_x=1.0,
+        ki_x=1.0,
+        kd_x=0.0,
+        kp_y=1.0,
+        ki_y=1.0,
+        kd_y=0.0,
+        acceleration_x=10.0,
+        acceleration_y=10.0,
+        watchdog_ms=2000,
+    )
+    controller, _, _, transport, clock = _stack(config)
+    _enter_tracking_on(controller, transport)
+    target = _target()
+    controller.update_tracking_backlash_inputs(
+        x=_backlash_axis(direction=1, redirected_timestamp_s=1.0),
+        y=_backlash_axis(direction=1, redirected_timestamp_s=10.0),
+    )
+
+    controller.submit_tracking_control(1, _tracking_error(target, 1.0, 1.0))
+    assert controller.flush_pending_motion() is not None
+    clock.now = 0.1
+    controller.submit_tracking_control(2, _tracking_error(target, 1.0, 1.0))
+    assert controller.flush_pending_motion() is not None
+    x_before = controller.pid_x.i_term
+
+    clock.now = 0.2
+    controller.submit_tracking_control(3, _tracking_error(target, -1.0, 1.0))
+    assert controller.flush_pending_motion() is not None
+    assert controller.pid_x.i_term == x_before
+
+    # A Y-axis redirect must not release an X-axis hold.
+    controller.update_tracking_backlash_inputs(
+        x=_backlash_axis(direction=1, redirected_timestamp_s=1.0),
+        y=_backlash_axis(direction=-1, redirected_timestamp_s=11.0),
+    )
+    clock.now = 0.3
+    controller.submit_tracking_control(4, _tracking_error(target, -1.0, 1.0))
+    assert controller.pid_x.i_term == x_before
+    assert controller.pid_x.last_step is not None
+    assert not controller.pid_x.last_step.integrator_updated
+    assert controller.flush_pending_motion() is not None
+
+    # A new X redirect timestamp with the wrong direction also cannot release it.
+    controller.update_tracking_backlash_inputs(
+        x=_backlash_axis(direction=1, redirected_timestamp_s=2.0),
+        y=_backlash_axis(direction=-1, redirected_timestamp_s=11.0),
+    )
+    clock.now = 0.4
+    controller.submit_tracking_control(5, _tracking_error(target, -1.0, 1.0))
+    assert controller.pid_x.i_term == x_before
+    assert controller.pid_x.last_step is not None
+    assert not controller.pid_x.last_step.integrator_updated
+    assert controller.flush_pending_motion() is not None
+
+    # Only the matching X-axis redirect releases the X hold.
+    controller.update_tracking_backlash_inputs(
+        x=_backlash_axis(direction=-1, redirected_timestamp_s=2.0),
+        y=_backlash_axis(direction=-1, redirected_timestamp_s=11.0),
+    )
+    clock.now = 0.5
+    controller.submit_tracking_control(6, _tracking_error(target, -1.0, 1.0))
+    assert controller.pid_x.last_step is not None
+    assert controller.pid_x.last_step.integrator_updated
+    assert controller.pid_x.i_term < x_before
+
+
+def test_tracking_backlash_hold_releases_on_calibrated_timeout() -> None:
+    config = _config(
+        kp_x=1.0,
+        ki_x=1.0,
+        kd_x=0.0,
+        acceleration_x=100.0,
+        watchdog_ms=5000,
+    )
+    controller, _, _, transport, clock = _stack(config)
+    _enter_tracking_on(controller, transport)
+    target = _target()
+    controller.update_tracking_backlash_inputs(
+        x=_backlash_axis(
+            positive_to_negative_s=0.2,
+            direction=1,
+            redirected_timestamp_s=1.0,
+        ),
+        y=None,
+    )
+
+    controller.submit_tracking_control(1, _tracking_error(target, 1.0))
+    assert controller.flush_pending_motion() is not None
+    clock.now = 0.1
+    controller.submit_tracking_control(2, _tracking_error(target, 1.0))
+    assert controller.flush_pending_motion() is not None
+    before = controller.pid_x.i_term
+
+    clock.now = 0.2
+    controller.submit_tracking_control(3, _tracking_error(target, -1.0))
+    assert controller.pid_x.i_term == before
+    assert controller.flush_pending_motion() is not None
+
+    # Previous applied velocity is ~1.1 deg/s, so braking is ~0.011 s and the
+    # calibrated hold expires well before t=0.5 s.
+    clock.now = 0.5
+    controller.submit_tracking_control(4, _tracking_error(target, -1.0))
+    assert controller.pid_x.last_step is not None
+    assert controller.pid_x.last_step.integrator_updated
+    assert controller.pid_x.i_term < before
+
+
+def test_tracking_backlash_uses_negative_to_positive_directional_delay() -> None:
+    config = _config(
+        kp_x=1.0,
+        ki_x=1.0,
+        kd_x=0.0,
+        acceleration_x=100.0,
+        watchdog_ms=5000,
+    )
+    controller, _, _, transport, clock = _stack(config)
+    _enter_tracking_on(controller, transport)
+    target = _target()
+    controller.update_tracking_backlash_inputs(
+        x=_backlash_axis(
+            positive_to_negative_s=1.0,
+            negative_to_positive_s=0.1,
+            direction=-1,
+            redirected_timestamp_s=1.0,
+        ),
+        y=None,
+    )
+
+    controller.submit_tracking_control(1, _tracking_error(target, -1.0))
+    assert controller.flush_pending_motion() is not None
+    clock.now = 0.1
+    controller.submit_tracking_control(2, _tracking_error(target, -1.0))
+    assert controller.flush_pending_motion() is not None
+    before = controller.pid_x.i_term
+
+    clock.now = 0.2
+    controller.submit_tracking_control(3, _tracking_error(target, 1.0))
+    assert controller.pid_x.i_term == before
+    assert controller.flush_pending_motion() is not None
+
+    # The -→+ delay is 0.1 s. If the opposite 1.0 s delay were selected by
+    # mistake, this sample would still be held.
+    clock.now = 0.35
+    controller.submit_tracking_control(4, _tracking_error(target, 1.0))
+    assert controller.pid_x.last_step is not None
+    assert controller.pid_x.last_step.integrator_updated
+    assert controller.pid_x.i_term > before
+
+
+def test_tracking_backlash_invalid_input_disables_hold_fail_closed() -> None:
+    config = _config(
+        kp_x=1.0,
+        ki_x=1.0,
+        kd_x=0.0,
+        acceleration_x=10.0,
+        watchdog_ms=2000,
+    )
+    controller, _, _, transport, clock = _stack(config)
+    _enter_tracking_on(controller, transport)
+    target = _target()
+    controller.update_tracking_backlash_inputs(
+        x=_backlash_axis(direction=1, redirected_timestamp_s=1.0),
+        y=None,
+    )
+
+    controller.submit_tracking_control(1, _tracking_error(target, 1.0))
+    assert controller.flush_pending_motion() is not None
+    clock.now = 0.1
+    controller.submit_tracking_control(2, _tracking_error(target, 1.0))
+    assert controller.flush_pending_motion() is not None
+    before = controller.pid_x.i_term
+    clock.now = 0.2
+    controller.submit_tracking_control(3, _tracking_error(target, -1.0))
+    assert controller.pid_x.i_term == before
+    assert controller.flush_pending_motion() is not None
+
+    controller.update_tracking_backlash_inputs(x=None, y=None)
+    clock.now = 0.3
+    controller.submit_tracking_control(4, _tracking_error(target, -1.0))
+
+    assert controller.pid_x.last_step is not None
+    assert controller.pid_x.last_step.integrator_updated
+    assert controller.pid_x.i_term < before
+
+
+def test_tracking_backlash_target_change_clears_previous_hold() -> None:
+    config = _config(
+        kp_x=1.0,
+        ki_x=1.0,
+        kd_x=0.0,
+        acceleration_x=10.0,
+        watchdog_ms=2000,
+    )
+    controller, _, _, transport, clock = _stack(config)
+    _enter_tracking_on(controller, transport)
+    controller.update_tracking_backlash_inputs(
+        x=_backlash_axis(direction=1, redirected_timestamp_s=1.0),
+        y=None,
+    )
+    first = _target(1)
+    second = _target(2)
+
+    controller.submit_tracking_control(1, _tracking_error(first, 1.0))
+    assert controller.flush_pending_motion() is not None
+    clock.now = 0.1
+    controller.submit_tracking_control(2, _tracking_error(first, 1.0))
+    assert controller.flush_pending_motion() is not None
+    clock.now = 0.2
+    controller.submit_tracking_control(3, _tracking_error(first, -1.0))
+    assert controller.pid_x.last_step is not None
+    assert not controller.pid_x.last_step.integrator_updated
+
+    clock.now = 0.3
+    controller.submit_tracking_control(4, _tracking_error(second, -1.0))
+    assert controller.flush_pending_motion() is not None
+    clock.now = 0.4
+    controller.submit_tracking_control(5, _tracking_error(second, -1.0))
+
+    assert controller.pid_x.last_step is not None
+    assert controller.pid_x.last_step.integrator_updated
+    assert controller.pid_x.i_term < 0.0
+
+
+def test_tracking_backlash_runtime_config_update_clears_active_hold() -> None:
+    config = _config(
+        kp_x=1.0,
+        ki_x=1.0,
+        kd_x=0.0,
+        acceleration_x=10.0,
+        watchdog_ms=2000,
+    )
+    controller, _, _, transport, clock = _stack(config)
+    _enter_tracking_on(controller, transport)
+    controller.update_tracking_backlash_inputs(
+        x=_backlash_axis(direction=1, redirected_timestamp_s=1.0),
+        y=None,
+    )
+    target = _target()
+
+    controller.submit_tracking_control(1, _tracking_error(target, 1.0))
+    assert controller.flush_pending_motion() is not None
+    clock.now = 0.1
+    controller.submit_tracking_control(2, _tracking_error(target, 1.0))
+    assert controller.flush_pending_motion() is not None
+    clock.now = 0.2
+    controller.submit_tracking_control(3, _tracking_error(target, -1.0))
+    assert controller.pid_x.last_step is not None
+    assert not controller.pid_x.last_step.integrator_updated
+    assert controller.flush_pending_motion() is not None
+    before = controller.pid_x.i_term
+
+    updated = replace(
+        config,
+        stm32=replace(config.stm32, acceleration_x_deg_s2=20.0),
+    )
+    controller.apply_config_update(ConfigUpdate(1, updated))
+
+    clock.now = 0.3
+    controller.submit_tracking_control(4, _tracking_error(target, -1.0))
+    assert controller.pid_x.last_step is not None
+    assert controller.pid_x.last_step.integrator_updated
+    assert controller.pid_x.i_term < before
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    ["invalidate", "stop", "motor_off", "emergency", "recovery", "mode_change"],
+)
+def test_tracking_backlash_hold_does_not_survive_safety_boundaries(
+    boundary: str,
+) -> None:
+    config = _config(
+        kp_x=1.0,
+        ki_x=1.0,
+        kd_x=0.0,
+        acceleration_x=10.0,
+        watchdog_ms=2000,
+    )
+    controller, _, _, transport, clock = _stack(config)
+    _enter_tracking_on(controller, transport)
+    target = _target()
+    controller.update_tracking_backlash_inputs(
+        x=_backlash_axis(direction=1, redirected_timestamp_s=1.0),
+        y=None,
+    )
+
+    controller.submit_tracking_control(1, _tracking_error(target, 1.0))
+    assert controller.flush_pending_motion() is not None
+    clock.now = 0.1
+    controller.submit_tracking_control(2, _tracking_error(target, 1.0))
+    assert controller.flush_pending_motion() is not None
+    clock.now = 0.2
+    controller.submit_tracking_control(3, _tracking_error(target, -1.0))
+    assert controller.pid_x.last_step is not None
+    assert not controller.pid_x.last_step.integrator_updated
+
+    if boundary == "invalidate":
+        assert controller.invalidate_tracking_control(4)
+    elif boundary == "stop":
+        controller.stop_motion()
+    elif boundary == "motor_off":
+        controller.motor_off()
+        controller.motor_on()
+    elif boundary == "emergency":
+        controller.emergency_stop()
+        controller.motor_on()
+    elif boundary == "recovery":
+        controller.reset_for_transport_recovery()
+        controller.motor_on()
+    elif boundary == "mode_change":
+        controller.set_control_mode(TurretControlMode.RELATIVE)
+        controller.set_control_mode(TurretControlMode.TRACKING)
+    else:  # pragma: no cover
+        raise AssertionError(boundary)
+
+    # The old hold must be gone. A fresh same-direction pair after the boundary
+    # therefore resumes ordinary integration instead of inheriting stale state.
+    clock.now = 0.3
+    controller.submit_tracking_control(5, _tracking_error(target, -1.0))
+    assert controller.flush_pending_motion() is not None
+    clock.now = 0.4
+    controller.submit_tracking_control(6, _tracking_error(target, -1.0))
+    assert controller.pid_x.last_step is not None
+    assert controller.pid_x.last_step.integrator_updated
 
 
 def test_controller_applies_valid_prediction_and_velocity_feed_forward() -> None:

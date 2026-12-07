@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from math import isfinite
 from time import monotonic, monotonic_ns
 from typing import Protocol
@@ -52,6 +53,47 @@ class ControllerStateError(ControllerError):
 type PendingMotion = MoveRelativeCommand | AxisVelocitySetpoint | None
 
 
+@dataclass(frozen=True, slots=True)
+class TrackingBacklashAxisInput:
+    """One axis of live mechanics/gyro input for tracking backlash compensation."""
+
+    positive_to_negative_delay_s: float
+    negative_to_positive_delay_s: float
+    motion_direction: int
+    motion_redirected_timestamp_s: float | None
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("positive_to_negative_delay_s", self.positive_to_negative_delay_s),
+            ("negative_to_positive_delay_s", self.negative_to_positive_delay_s),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                raise TypeError(f"{name} must be a number")
+            if not isfinite(float(value)) or float(value) < 0.0:
+                raise ValueError(f"{name} must be a non-negative finite number")
+        if isinstance(self.motion_direction, bool) or not isinstance(
+            self.motion_direction, int
+        ):
+            raise TypeError("motion_direction must be an integer")
+        if self.motion_direction not in (-1, 0, 1):
+            raise ValueError("motion_direction must be -1, 0, or 1")
+        timestamp = self.motion_redirected_timestamp_s
+        if timestamp is not None:
+            if isinstance(timestamp, bool) or not isinstance(timestamp, int | float):
+                raise TypeError("motion_redirected_timestamp_s must be a number")
+            if not isfinite(float(timestamp)) or float(timestamp) < 0.0:
+                raise ValueError(
+                    "motion_redirected_timestamp_s must be a non-negative finite number"
+                )
+
+
+@dataclass(frozen=True, slots=True)
+class _TrackingBacklashHold:
+    direction: int
+    deadline_s: float
+    baseline_redirect_timestamp_s: float | None
+
+
 class TurretController:
     """Single owner of applied control mode, PID, and latest pending motion."""
 
@@ -81,6 +123,10 @@ class TurretController:
         self._last_tracking_time_s: float | None = None
         self._last_applied_tracking_velocity: AxisVelocitySetpoint | None = None
         self._pending_tracking_velocity: AxisVelocitySetpoint | None = None
+        self._tracking_backlash_x: TrackingBacklashAxisInput | None = None
+        self._tracking_backlash_y: TrackingBacklashAxisInput | None = None
+        self._tracking_backlash_hold_x: _TrackingBacklashHold | None = None
+        self._tracking_backlash_hold_y: _TrackingBacklashHold | None = None
         self._operator_motion = OperatorMotionSample(
             enabled=False,
             mode=OperatorControlMode.TRIM,
@@ -121,6 +167,24 @@ class TurretController:
     @property
     def pid_y(self) -> AxisPid:
         return self._pid_y
+
+    def update_tracking_backlash_inputs(
+        self,
+        *,
+        x: TrackingBacklashAxisInput | None,
+        y: TrackingBacklashAxisInput | None,
+    ) -> None:
+        """Refresh live backlash inputs; ``None`` disables that axis fail-closed."""
+        if x is not None and not isinstance(x, TrackingBacklashAxisInput):
+            raise TypeError("x must be TrackingBacklashAxisInput or None")
+        if y is not None and not isinstance(y, TrackingBacklashAxisInput):
+            raise TypeError("y must be TrackingBacklashAxisInput or None")
+        self._tracking_backlash_x = x
+        self._tracking_backlash_y = y
+        if x is None:
+            self._tracking_backlash_hold_x = None
+        if y is None:
+            self._tracking_backlash_hold_y = None
 
     def submit_move_relative(self, command: MoveRelativeCommand) -> None:
         if self._control_mode is not TurretControlMode.RELATIVE:
@@ -300,43 +364,78 @@ class TurretController:
         feed_forward = self._tracking_control_config.feed_forward
         x_usable = sample.rate_valid_x and sample.target_rate_x_deg_s is not None
         y_usable = sample.rate_valid_y and sample.target_rate_y_deg_s is not None
+        x_prediction_offset = (
+            sample.prediction_offset_x_deg
+            if x_usable and prediction.enabled
+            else 0.0
+        )
+        y_prediction_offset = (
+            sample.prediction_offset_y_deg
+            if y_usable and prediction.enabled
+            else 0.0
+        )
+        x_feed_forward = (
+            feed_forward.gain_x * sample.target_rate_x_deg_s
+            if x_usable and feed_forward.enabled
+            else 0.0
+        )
+        y_feed_forward = (
+            feed_forward.gain_y * sample.target_rate_y_deg_s
+            if y_usable and feed_forward.enabled
+            else 0.0
+        )
+        previous_tracking = self._last_applied_tracking_velocity
+        expected_x = (
+            self._pid_x.gains.kp * (sample.real_error_x_deg + x_prediction_offset)
+            + self._pid_x.i_term
+            + x_feed_forward
+        )
+        expected_y = (
+            self._pid_y.gains.kp * (sample.real_error_y_deg + y_prediction_offset)
+            + self._pid_y.i_term
+            + y_feed_forward
+        )
+        self._tracking_backlash_hold_x = self._update_tracking_backlash_hold(
+            "x",
+            self._tracking_backlash_hold_x,
+            backlash_input=self._tracking_backlash_x,
+            previous_velocity=(
+                0.0
+                if previous_tracking is None
+                else previous_tracking.velocity_x_deg_s
+            ),
+            direction_request=expected_x,
+            acceleration_deg_s2=self._config.stm32.acceleration_x_deg_s2,
+            now_s=now,
+        )
+        self._tracking_backlash_hold_y = self._update_tracking_backlash_hold(
+            "y",
+            self._tracking_backlash_hold_y,
+            backlash_input=self._tracking_backlash_y,
+            previous_velocity=(
+                0.0
+                if previous_tracking is None
+                else previous_tracking.velocity_y_deg_s
+            ),
+            direction_request=expected_y,
+            acceleration_deg_s2=self._config.stm32.acceleration_y_deg_s2,
+            now_s=now,
+        )
         velocity_x = self._pid_x.step(
             sample.real_error_x_deg,
             now_s=now,
-            proportional_offset=(
-                sample.prediction_offset_x_deg
-                if x_usable and prediction.enabled
-                else 0.0
-            ),
-            integral_offset=(
-                sample.prediction_offset_x_deg
-                if x_usable and prediction.enabled
-                else 0.0
-            ),
-            feed_forward=(
-                feed_forward.gain_x * sample.target_rate_x_deg_s
-                if x_usable and feed_forward.enabled
-                else 0.0
-            ),
+            proportional_offset=x_prediction_offset,
+            integral_offset=x_prediction_offset,
+            feed_forward=x_feed_forward,
+            integrate=self._tracking_backlash_hold_x is None,
         )
         velocity_y = self._pid_y.step(
             sample.real_error_y_deg,
             now_s=now,
-            proportional_offset=(
-                sample.prediction_offset_y_deg
-                if y_usable and prediction.enabled
-                else 0.0
-            ),
-            integral_offset=(
-                sample.prediction_offset_y_deg
-                if y_usable and prediction.enabled
-                else 0.0
-            ),
-            feed_forward=(
-                feed_forward.gain_y * sample.target_rate_y_deg_s
-                if y_usable and feed_forward.enabled
-                else 0.0
-            ),
+            proportional_offset=y_prediction_offset,
+            integral_offset=y_prediction_offset,
+            feed_forward=y_feed_forward,
+            integrate=self._tracking_backlash_hold_y is None,
         )
         control_id = self._next_control_id
         self._next_control_id += 1
@@ -388,6 +487,80 @@ class TurretController:
         self._last_tracking_time_s = now
         self._last_processed_revision = revision
         return True
+
+    def _update_tracking_backlash_hold(
+        self,
+        axis: str,
+        current: _TrackingBacklashHold | None,
+        *,
+        backlash_input: TrackingBacklashAxisInput | None,
+        previous_velocity: float,
+        direction_request: float,
+        acceleration_deg_s2: float,
+        now_s: float,
+    ) -> _TrackingBacklashHold | None:
+        if backlash_input is None:
+            return None
+
+        new_direction = self._velocity_direction(direction_request)
+        previous_direction = self._velocity_direction(previous_velocity)
+        if current is not None:
+            if new_direction != 0 and new_direction != current.direction:
+                _LOGGER.info(
+                    "Tracking backlash hold cancelled axis=%s reason=direction_changed",
+                    axis,
+                )
+                return None
+            redirected = backlash_input.motion_redirected_timestamp_s
+            if (
+                redirected is not None
+                and redirected != current.baseline_redirect_timestamp_s
+                and backlash_input.motion_direction == current.direction
+            ):
+                _LOGGER.info(
+                    "Tracking backlash hold released axis=%s reason=gyro_redirect",
+                    axis,
+                )
+                return None
+            if now_s >= current.deadline_s:
+                _LOGGER.info(
+                    "Tracking backlash hold released axis=%s reason=calibrated_timeout",
+                    axis,
+                )
+                return None
+            return current
+
+        if (
+            new_direction == 0
+            or previous_direction == 0
+            or new_direction == previous_direction
+        ):
+            return None
+        reversal_delay_s = (
+            backlash_input.positive_to_negative_delay_s
+            if previous_direction > 0
+            else backlash_input.negative_to_positive_delay_s
+        )
+        if reversal_delay_s <= 0.0:
+            return None
+        braking_time_s = abs(previous_velocity) / max(float(acceleration_deg_s2), 1e-12)
+        hold = _TrackingBacklashHold(
+            direction=new_direction,
+            deadline_s=now_s + braking_time_s + reversal_delay_s,
+            baseline_redirect_timestamp_s=(
+                backlash_input.motion_redirected_timestamp_s
+            ),
+        )
+        _LOGGER.info(
+            "Tracking backlash hold started axis=%s direction=%+d delay_s=%.4f "
+            "braking_s=%.4f deadline_s=%.3f",
+            axis,
+            new_direction,
+            reversal_delay_s,
+            braking_time_s,
+            hold.deadline_s,
+        )
+        return hold
 
     def _log_tracking_control(
         self,
@@ -487,6 +660,7 @@ class TurretController:
         if not isinstance(config, TrackingControlConfig):
             raise TypeError("config must be TrackingControlConfig")
         self._tracking_control_config = config
+        self._clear_tracking_backlash_holds()
 
     def continue_tracking_motion(self, revision: int) -> bool:
         """Repeat the last confirmed tracking velocity without recomputing PID."""
@@ -759,6 +933,7 @@ class TurretController:
 
         old = self._config
         new = update.config
+        self._clear_tracking_backlash_holds()
         self._apply_axis_runtime_config(
             self._pid_x,
             old_gains=self._x_gains(old.controller),
@@ -811,8 +986,13 @@ class TurretController:
     def _reset_pid(self) -> None:
         self._pid_x.reset()
         self._pid_y.reset()
+        self._clear_tracking_backlash_holds()
         self._target = None
         self._last_tracking_time_s = None
+
+    def _clear_tracking_backlash_holds(self) -> None:
+        self._tracking_backlash_hold_x = None
+        self._tracking_backlash_hold_y = None
 
     def _queue_tracking_velocity(
         self,
@@ -919,6 +1099,14 @@ class TurretController:
         return abs(velocity_x_deg_s) <= 1e-12 and abs(velocity_y_deg_s) <= 1e-12
 
     @staticmethod
+    def _velocity_direction(value: float) -> int:
+        if value > 1e-12:
+            return 1
+        if value < -1e-12:
+            return -1
+        return 0
+
+    @staticmethod
     def _clamp_symmetric(value: float, limit: float) -> float:
         return max(-limit, min(limit, float(value)))
 
@@ -970,5 +1158,6 @@ __all__ = [
     "ControllerModeError",
     "ControllerStateError",
     "PendingMotion",
+    "TrackingBacklashAxisInput",
     "TurretController",
 ]
