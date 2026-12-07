@@ -104,6 +104,11 @@ from navmin.ui.video_view import (
     project_control_prediction,
     reticle_segments,
 )
+from navmin.vision.focus_feedback import (
+    FocusFeedbackMode,
+    FocusFeedbackSample,
+    FocusFeedbackState,
+)
 from navmin.vision.processor import (
     DEFAULT_VISION_PROCESSOR_CLASS,
     VT11_VISION_PROCESSOR_CLASS,
@@ -495,6 +500,10 @@ def _window(
     apply_vision_processing_scope: (
         Callable[[ProcessingScope, CameraRole], None] | None
     ) = None,
+    focus_feedback_state_provider: Callable[[], FocusFeedbackState] | None = None,
+    set_focus_feedback_mode: (
+        Callable[[FocusFeedbackMode], FocusFeedbackState] | None
+    ) = None,
     apply_tracking_control_tuning: (
         Callable[[TrackingControlConfig], None] | None
     ) = None,
@@ -570,6 +579,8 @@ def _window(
         apply_vt11_ui_config=apply_vt11_ui_config,
         vision_processing_scope=vision_processing_scope,
         apply_vision_processing_scope=apply_vision_processing_scope,
+        focus_feedback_state_provider=focus_feedback_state_provider,
+        set_focus_feedback_mode=set_focus_feedback_mode,
         tracking_control_config=mediator.tracking_estimator.config,
         apply_tracking_control_tuning=(
             apply_tracking_control_tuning or (lambda _config: None)
@@ -1468,6 +1479,168 @@ def test_processing_scope_checkbox_follows_large_camera_and_uses_existing_scope(
         ProcessingScope.MAIN_AND_PREVIEW,
         CameraRole.STEREO_LEFT,
     )
+    window.close()
+
+
+def test_focus_feedback_buttons_toggle_modes_and_show_current_best_percent(
+    qt_application: QApplication,
+) -> None:
+    holder = {
+        "state": FocusFeedbackState(
+            mode=FocusFeedbackMode.OFF,
+            session_id=0,
+            active_camera=None,
+            active_generation=None,
+            latest_sample=None,
+        )
+    }
+    requested: list[FocusFeedbackMode] = []
+
+    def set_mode(mode: FocusFeedbackMode) -> FocusFeedbackState:
+        requested.append(mode)
+        if mode is FocusFeedbackMode.OFF:
+            state = FocusFeedbackState(
+                mode=mode,
+                session_id=len(requested),
+                active_camera=None,
+                active_generation=None,
+                latest_sample=None,
+            )
+        else:
+            camera = (
+                CameraRole.STEREO_LEFT
+                if mode is FocusFeedbackMode.LEFT
+                else CameraRole.STEREO_RIGHT
+            )
+            sample = FocusFeedbackSample(
+                session_id=len(requested),
+                camera=camera,
+                generation=3,
+                frame_id=17,
+                receive_timestamp_ns=123_000_000,
+                raw_score=130.0,
+                smoothed_score=120.0,
+                best_score=150.0,
+                relative_score=0.8,
+                frequency_hz=1890.0,
+            )
+            state = FocusFeedbackState(
+                mode=mode,
+                session_id=len(requested),
+                active_camera=camera,
+                active_generation=3,
+                latest_sample=sample,
+            )
+        holder["state"] = state
+        return state
+
+    window, _mediator_value, _turret, _bindings_value, _states = _window(
+        qt_application,
+        include_right=True,
+        focus_feedback_state_provider=lambda: holder["state"],
+        set_focus_feedback_mode=set_mode,
+    )
+    operator = window.operator_window
+
+    assert not operator.focus_left_button.isChecked()
+    assert not operator.focus_right_button.isChecked()
+    assert "ВЫКЛ" in operator.focus_status_label.text()
+
+    operator.focus_left_button.click()
+    assert requested[-1] is FocusFeedbackMode.LEFT
+    assert operator.focus_left_button.isChecked()
+    assert not operator.focus_right_button.isChecked()
+    assert "текущий: 120.0" in operator.focus_status_label.text()
+    assert "лучший: 150.0" in operator.focus_status_label.text()
+    assert "80.0 %" in operator.focus_status_label.text()
+
+    operator.focus_left_button.click()
+    assert requested[-1] is FocusFeedbackMode.OFF
+    assert not operator.focus_left_button.isChecked()
+    assert not operator.focus_right_button.isChecked()
+
+    operator.focus_right_button.click()
+    assert requested[-1] is FocusFeedbackMode.RIGHT
+    assert not operator.focus_left_button.isChecked()
+    assert operator.focus_right_button.isChecked()
+    window.close()
+    assert requested[-1] is FocusFeedbackMode.OFF
+
+
+def test_hiding_operator_window_stops_active_focus_feedback(
+    qt_application: QApplication,
+) -> None:
+    state = FocusFeedbackState(
+        mode=FocusFeedbackMode.OFF,
+        session_id=0,
+        active_camera=None,
+        active_generation=None,
+        latest_sample=None,
+    )
+    requested: list[FocusFeedbackMode] = []
+
+    def set_mode(mode: FocusFeedbackMode) -> FocusFeedbackState:
+        nonlocal state
+        requested.append(mode)
+        active_camera = (
+            CameraRole.STEREO_LEFT
+            if mode is FocusFeedbackMode.LEFT
+            else CameraRole.STEREO_RIGHT
+            if mode is FocusFeedbackMode.RIGHT
+            else None
+        )
+        state = FocusFeedbackState(
+            mode=mode,
+            session_id=len(requested),
+            active_camera=active_camera,
+            active_generation=1 if active_camera is not None else None,
+            latest_sample=None,
+        )
+        return state
+
+    window, _mediator_value, _turret, _bindings_value, _states = _window(
+        qt_application,
+        include_right=True,
+        focus_feedback_state_provider=lambda: state,
+        set_focus_feedback_mode=set_mode,
+    )
+    operator = window.operator_window
+    operator.show()
+    qt_application.processEvents()
+    operator.focus_left_button.click()
+    assert requested[-1] is FocusFeedbackMode.LEFT
+
+    operator.hide()
+    qt_application.processEvents()
+    assert requested[-1] is FocusFeedbackMode.OFF
+    assert state.mode is FocusFeedbackMode.OFF
+    window.close()
+
+
+def test_focus_right_button_is_disabled_when_right_camera_is_unavailable(
+    qt_application: QApplication,
+) -> None:
+    state = FocusFeedbackState(
+        mode=FocusFeedbackMode.OFF,
+        session_id=0,
+        active_camera=None,
+        active_generation=None,
+        latest_sample=None,
+    )
+    window, _mediator_value, _turret, _bindings_value, _states = _window(
+        qt_application,
+        include_right=False,
+        focus_feedback_state_provider=lambda: state,
+        set_focus_feedback_mode=lambda mode: replace(
+            state,
+            mode=mode,
+            active_camera=(
+                CameraRole.STEREO_LEFT if mode is FocusFeedbackMode.LEFT else None
+            ),
+        ),
+    )
+    assert window.operator_window.focus_left_button.isEnabled()
+    assert not window.operator_window.focus_right_button.isEnabled()
     window.close()
 
 

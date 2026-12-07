@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QKeyEvent
+from PyQt6.QtGui import QHideEvent, QKeyEvent
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -45,6 +45,10 @@ from navmin.config.models import (
 )
 from navmin.contracts import CameraRole, CameraStatus, TurretControlMode, TurretState
 from navmin.core import AxisTrackingEstimate, TrackingEstimatorDiagnostics
+from navmin.vision.focus_feedback import (
+    FocusFeedbackMode,
+    FocusFeedbackState,
+)
 from navmin.vision.processor import (
     DEFAULT_VISION_PROCESSOR_CLASS,
     VT11_VISION_PROCESSOR_CLASS,
@@ -122,6 +126,10 @@ class OperatorWindow(QWidget):
         on_vt11_ui_config_changed: Callable[[Vt11UiConfig], None],
         vision_processing_scope: ProcessingScope,
         on_vision_processing_scope_changed: Callable[[ProcessingScope], None],
+        focus_feedback_state: FocusFeedbackState,
+        on_focus_feedback_mode_changed: (
+            Callable[[FocusFeedbackMode], FocusFeedbackState] | None
+        ),
         operator_input_config: OperatorInputConfig,
         on_operator_input_config_changed: Callable[[OperatorInputConfig], None],
         on_capture_input_binding: Callable[[str, int], None],
@@ -177,6 +185,10 @@ class OperatorWindow(QWidget):
         self._on_apply_tracking_stereo_right_hfov_deg = (
             on_apply_tracking_stereo_right_hfov_deg
         )
+        if not isinstance(focus_feedback_state, FocusFeedbackState):
+            raise TypeError("focus_feedback_state must be FocusFeedbackState")
+        self._focus_feedback_state = focus_feedback_state
+        self._on_focus_feedback_mode_changed = on_focus_feedback_mode_changed
         self._tracking_visualization_config = tracking_visualization_config
         self._on_tracking_visualization_changed = on_tracking_visualization_changed
         self._vt11_ui_config = vt11_ui_config
@@ -247,6 +259,7 @@ class OperatorWindow(QWidget):
         self._build_tracking_controls(tracking_control_config, aiming_config)
         self._build_visualization_controls(tracking_visualization_config)
         self._build_detector_controls(vision_processing_scope)
+        self._build_focus_feedback_controls()
         self._build_vt11_controls(vt11_ui_config)
         self._build_input_controls(operator_input_config)
         self._build_diagnostics_controls()
@@ -255,6 +268,24 @@ class OperatorWindow(QWidget):
 
         self.setMinimumSize(720, 560)
         self.resize(880, 720)
+
+    def _build_focus_feedback_controls(self) -> None:
+        self.focus_left_button = QPushButton("Фокус: левая")
+        self.focus_left_button.setCheckable(True)
+        self.focus_left_button.clicked.connect(
+            lambda _checked=False: self._toggle_focus_feedback(FocusFeedbackMode.LEFT)
+        )
+        self.focus_right_button = QPushButton("Фокус: правая")
+        self.focus_right_button.setCheckable(True)
+        self.focus_right_button.clicked.connect(
+            lambda _checked=False: self._toggle_focus_feedback(FocusFeedbackMode.RIGHT)
+        )
+        self.focus_right_button.setEnabled(
+            CameraRole.STEREO_RIGHT in self._available_cameras
+        )
+        self.focus_status_label = QLabel()
+        self.focus_status_label.setWordWrap(True)
+        self.set_focus_feedback_state(self._focus_feedback_state)
 
     def _build_pid_controls(self, config: PidControllerConfig) -> None:
         self.pid_inputs = {
@@ -871,6 +902,20 @@ class OperatorWindow(QWidget):
         )
         right_note.setWordWrap(True)
         layout.addWidget(right_note)
+
+        focus_group = QGroupBox("Оптический фокус")
+        focus_layout = QGridLayout(focus_group)
+        focus_layout.addWidget(self.focus_left_button, 0, 0)
+        focus_layout.addWidget(self.focus_right_button, 0, 1)
+        focus_layout.addWidget(self.focus_status_label, 1, 0, 1, 2)
+        focus_note = QLabel(
+            "Повторное нажатие активной кнопки выключает фокус. "
+            "При скрытии окна настроек фокус автоматически отключается."
+        )
+        focus_note.setWordWrap(True)
+        focus_layout.addWidget(focus_note, 2, 0, 1, 2)
+        layout.addWidget(focus_group)
+
         layout.addStretch(1)
         return page
 
@@ -1692,6 +1737,63 @@ class OperatorWindow(QWidget):
         self.mode_label.setText(f"Режим: {mode}")
         self.motor_label.setText(f"Мотор: {state.motor_state.value.upper()}")
 
+    def _toggle_focus_feedback(self, requested_mode: FocusFeedbackMode) -> None:
+        callback = self._on_focus_feedback_mode_changed
+        if callback is None:
+            return
+        current = self._focus_feedback_state.mode
+        next_mode = (
+            FocusFeedbackMode.OFF if current is requested_mode else requested_mode
+        )
+        self.set_focus_feedback_state(callback(next_mode))
+
+    def set_focus_feedback_state(self, state: FocusFeedbackState) -> None:
+        if not isinstance(state, FocusFeedbackState):
+            raise TypeError("state must be FocusFeedbackState")
+        self._focus_feedback_state = state
+        if hasattr(self, "focus_left_button"):
+            self.focus_left_button.setChecked(state.mode is FocusFeedbackMode.LEFT)
+            self.focus_left_button.setEnabled(
+                self._on_focus_feedback_mode_changed is not None
+            )
+        if hasattr(self, "focus_right_button"):
+            right_available = CameraRole.STEREO_RIGHT in self._available_cameras
+            self.focus_right_button.setChecked(state.mode is FocusFeedbackMode.RIGHT)
+            self.focus_right_button.setEnabled(
+                right_available
+                and self._on_focus_feedback_mode_changed is not None
+            )
+        if not hasattr(self, "focus_status_label"):
+            return
+        sample = state.latest_sample
+        if state.mode is FocusFeedbackMode.OFF:
+            self.focus_status_label.setText(
+                "Фокус: ВЫКЛ | текущий: — | лучший: — | — %"
+            )
+            return
+        camera_label = (
+            "левая"
+            if state.mode is FocusFeedbackMode.LEFT
+            else "правая"
+        )
+        if sample is None:
+            self.focus_status_label.setText(
+                f"Фокус: {camera_label} | ожидание кадра"
+            )
+            return
+        self.focus_status_label.setText(
+            "Фокус: "
+            f"{camera_label} | текущий: {sample.smoothed_score:.1f} | "
+            f"лучший: {sample.best_score:.1f} | "
+            f"{sample.relative_score * 100.0:.1f} %"
+        )
+
+    def _stop_focus_feedback(self) -> None:
+        callback = self._on_focus_feedback_mode_changed
+        if callback is None or self._focus_feedback_state.mode is FocusFeedbackMode.OFF:
+            return
+        self.set_focus_feedback_state(callback(FocusFeedbackMode.OFF))
+
     def set_aim_point_selection_state(self, active: bool) -> None:
         self.aim_point_button.setText(
             "ПРИЦЕЛЬНАЯ ТОЧКА — НАСТРОЙКА" if active else "ПРИЦЕЛЬНАЯ ТОЧКА"
@@ -1700,6 +1802,10 @@ class OperatorWindow(QWidget):
     def set_fullscreen_state(self, fullscreen: bool) -> None:
         state = "ВКЛ" if fullscreen else "ВЫКЛ"
         self.fullscreen_button.setText(f"Полноэкранный режим: {state}")
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        self._stop_focus_feedback()
+        super().hideEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape:

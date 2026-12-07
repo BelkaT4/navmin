@@ -910,6 +910,24 @@ def test_application_shutdown_closes_focus_buzzer_without_stop_packet() -> None:
     assert runtime.focus_feedback_runtime.state.mode is FocusFeedbackMode.OFF
 
 
+def test_focus_feedback_ui_dependencies_control_runtime() -> None:
+    runtime, _sources, _endpoint = _injected_runtime(stereo_right_enabled=True)
+    ui = runtime.ui_dependencies
+
+    assert ui.focus_feedback_state_provider is not None
+    assert ui.set_focus_feedback_mode is not None
+    assert ui.focus_feedback_state_provider().mode is FocusFeedbackMode.OFF
+
+    left = ui.set_focus_feedback_mode(FocusFeedbackMode.LEFT)
+    assert left.mode is FocusFeedbackMode.LEFT
+    assert left.active_camera is CameraRole.STEREO_LEFT
+    assert ui.focus_feedback_state_provider().mode is FocusFeedbackMode.LEFT
+
+    off = ui.set_focus_feedback_mode(FocusFeedbackMode.OFF)
+    assert off.mode is FocusFeedbackMode.OFF
+    assert off.active_camera is None
+
+
 def test_application_composition_applies_configured_opencv_thread_limit(monkeypatch) -> None:
     applied: list[int] = []
     monkeypatch.setattr(

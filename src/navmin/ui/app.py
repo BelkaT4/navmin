@@ -25,6 +25,10 @@ from navmin.diagnostics.live_video_latency_calibration import (
 from navmin.imu import ImuCalibrationControls, ImuRuntimeState
 from navmin.motion_calibration import MotionCalibrationRuntime, MotionProfile
 from navmin.recording import RecordingRuntime, RecordingSessionInfo
+from navmin.vision.focus_feedback import (
+    FocusFeedbackMode,
+    FocusFeedbackState,
+)
 from navmin.vision.processor import VisionProcessorSelection
 
 from .bridge import CameraUiBinding
@@ -58,6 +62,10 @@ def run_ui(
     vision_processing_scope: ProcessingScope = ProcessingScope.MAIN_AND_PREVIEW,
     apply_vision_processing_scope: (
         Callable[[ProcessingScope, CameraRole], None] | None
+    ) = None,
+    focus_feedback_state_provider: Callable[[], FocusFeedbackState] | None = None,
+    set_focus_feedback_mode: (
+        Callable[[FocusFeedbackMode], FocusFeedbackState] | None
     ) = None,
     vision_processor_selections: Mapping[CameraRole, VisionProcessorSelection] | None = None,
     apply_vision_processor_selection: (
@@ -110,6 +118,8 @@ def run_ui(
         apply_vt11_ui_config=apply_vt11_ui_config,
         vision_processing_scope=vision_processing_scope,
         apply_vision_processing_scope=apply_vision_processing_scope,
+        focus_feedback_state_provider=focus_feedback_state_provider,
+        set_focus_feedback_mode=set_focus_feedback_mode,
         vision_processor_selections=vision_processor_selections,
         apply_vision_processor_selection=apply_vision_processor_selection,
         recording_runtime=recording_runtime,

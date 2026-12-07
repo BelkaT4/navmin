@@ -1095,6 +1095,8 @@ def test_run_loaded_application_uses_shared_runtime_ui_surface_and_shutdown() ->
         ui_config=inputs.config.ui,
         vision_processor_selections={},
         apply_vision_processor_selection=lambda _camera, _selection: None,
+        focus_feedback_state_provider=lambda: object(),
+        set_focus_feedback_mode=lambda mode: mode,
     )
 
     class FakeRuntime:
@@ -1154,6 +1156,14 @@ def test_run_loaded_application_uses_shared_runtime_ui_surface_and_shutdown() ->
             is inputs.config.tracking_visualization
         )
         assert kwargs["ui_config"] is inputs.config.ui
+        assert (
+            kwargs["focus_feedback_state_provider"]
+            is ui_dependencies.focus_feedback_state_provider
+        )
+        assert (
+            kwargs["set_focus_feedback_mode"]
+            is ui_dependencies.set_focus_feedback_mode
+        )
         assert kwargs["persist_ui_config"] is None
         assert kwargs["persist_tracking_visualization"] is None
         assert kwargs["show_diagnostic_clock"] is False

@@ -72,7 +72,11 @@ from navmin.vision.focus_buzzer import (
     FocusBuzzerFeedbackSink,
     FocusBuzzerTransport,
 )
-from navmin.vision.focus_feedback import FocusFeedbackMode, FocusFeedbackRuntime
+from navmin.vision.focus_feedback import (
+    FocusFeedbackMode,
+    FocusFeedbackRuntime,
+    FocusFeedbackState,
+)
 from navmin.vision.gstreamer_source import (
     GStreamerRtpJpegSource,
     GStreamerRtspSource,
@@ -200,6 +204,10 @@ class UiRuntimeDependencies:
     apply_vt11_ui_config: Callable[[Vt11UiConfig], None]
     vision_processing_scope: ProcessingScope
     apply_vision_processing_scope: Callable[[ProcessingScope, CameraRole], None]
+    focus_feedback_state_provider: Callable[[], FocusFeedbackState] | None = None
+    set_focus_feedback_mode: (
+        Callable[[FocusFeedbackMode], FocusFeedbackState] | None
+    ) = None
     tracking_stereo_left_nominal_hfov_deg: float | None = None
     tracking_stereo_left_hfov_deg: float | None = None
     apply_tracking_stereo_left_hfov_deg: Callable[[float], None] | None = None
@@ -405,6 +413,8 @@ class ApplicationRuntime:
             apply_vt11_ui_config=self.apply_vt11_ui_config,
             vision_processing_scope=vision_processing_scope,
             apply_vision_processing_scope=self.apply_vision_processing_scope,
+            focus_feedback_state_provider=self.focus_feedback_state,
+            set_focus_feedback_mode=self.set_focus_feedback_mode,
             vision_processor_selections=self._vision_processor_selections,
             apply_vision_processor_selection=self.apply_vision_processor_selection,
             recording_runtime=self.recording_runtime,
@@ -451,6 +461,16 @@ class ApplicationRuntime:
     @property
     def ui_dependencies(self) -> UiRuntimeDependencies:
         return self._ui_dependencies
+
+    def focus_feedback_state(self) -> FocusFeedbackState:
+        """Return the current optical-focus feedback state for UI presentation."""
+        return self.focus_feedback_runtime.state
+
+    def set_focus_feedback_mode(
+        self, mode: FocusFeedbackMode
+    ) -> FocusFeedbackState:
+        """Apply one mutually-exclusive manual focus feedback mode."""
+        return self.focus_feedback_runtime.set_mode(mode)
 
     def start_recording(
         self,

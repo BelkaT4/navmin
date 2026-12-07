@@ -581,6 +581,10 @@ def run_loaded_application(
                 inputs.config.vision.processing_scope,
             ),
             apply_vision_processing_scope=apply_vision_processing_scope,
+            focus_feedback_state_provider=getattr(
+                ui, "focus_feedback_state_provider", None
+            ),
+            set_focus_feedback_mode=getattr(ui, "set_focus_feedback_mode", None),
             vision_processor_selections=ui.vision_processor_selections,
             apply_vision_processor_selection=apply_vision_processor_selection,
             recording_runtime=getattr(ui, "recording_runtime", None),

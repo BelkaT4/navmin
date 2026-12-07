@@ -75,6 +75,10 @@ from navmin.recording import (
 )
 from navmin.recording_adapter import assemble_recording_frame_packet
 from navmin.vision.candidate_selection import candidate_at_point
+from navmin.vision.focus_feedback import (
+    FocusFeedbackMode,
+    FocusFeedbackState,
+)
 from navmin.vision.processor import VisionProcessorSelection, VisionTrackingDiagnostics
 
 from .bridge import CameraUiBinding, UiStatePump
@@ -195,6 +199,10 @@ class MainWindow(QMainWindow):
         apply_vision_processing_scope: (
             Callable[[ProcessingScope, CameraRole], None] | None
         ) = None,
+        focus_feedback_state_provider: Callable[[], FocusFeedbackState] | None = None,
+        set_focus_feedback_mode: (
+            Callable[[FocusFeedbackMode], FocusFeedbackState] | None
+        ) = None,
         vision_processor_selections: Mapping[CameraRole, VisionProcessorSelection] | None = None,
         apply_vision_processor_selection: (
             Callable[[CameraRole, VisionProcessorSelection], None] | None
@@ -256,6 +264,8 @@ class MainWindow(QMainWindow):
         self._apply_vt11_ui_config = apply_vt11_ui_config
         self._vision_processing_scope = vision_processing_scope
         self._apply_vision_processing_scope = apply_vision_processing_scope
+        self._focus_feedback_state_provider = focus_feedback_state_provider
+        self._set_focus_feedback_mode_callback = set_focus_feedback_mode
         self._show_stereo_right_camera = bool(
             ui_config.show_stereo_right_camera
             and CameraRole.STEREO_RIGHT in self._available_cameras
@@ -547,6 +557,12 @@ class MainWindow(QMainWindow):
             on_vt11_ui_config_changed=self._set_vt11_ui_config,
             vision_processing_scope=self._vision_processing_scope,
             on_vision_processing_scope_changed=self._set_vision_processing_scope,
+            focus_feedback_state=self._current_focus_feedback_state(),
+            on_focus_feedback_mode_changed=(
+                self._set_focus_feedback_mode
+                if self._set_focus_feedback_mode_callback is not None
+                else None
+            ),
             operator_input_config=self._ui_config.input,
             on_operator_input_config_changed=self._set_operator_input_config,
             on_capture_input_binding=self._start_input_binding_capture,
@@ -614,6 +630,7 @@ class MainWindow(QMainWindow):
             self.operator_window.set_fullscreen_state(self.isFullScreen())
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._set_focus_feedback_mode(FocusFeedbackMode.OFF)
         self.operator_input_runtime.close()
         self._stop_recording()
         if self.motion_calibration_window is not None:
@@ -751,6 +768,46 @@ class MainWindow(QMainWindow):
         self._mediator.submit_operator_motion(sample)
         self._last_operator_motion_sample = sample
         self._last_operator_motion_submit_ns = timestamp_ns
+
+    @staticmethod
+    def _disabled_focus_feedback_state() -> FocusFeedbackState:
+        return FocusFeedbackState(
+            mode=FocusFeedbackMode.OFF,
+            session_id=0,
+            active_camera=None,
+            active_generation=None,
+            latest_sample=None,
+        )
+
+    def _current_focus_feedback_state(self) -> FocusFeedbackState:
+        provider = self._focus_feedback_state_provider
+        if provider is None:
+            return self._disabled_focus_feedback_state()
+        state = provider()
+        if not isinstance(state, FocusFeedbackState):
+            raise TypeError("focus_feedback_state_provider must return FocusFeedbackState")
+        return state
+
+    def _set_focus_feedback_mode(self, mode: FocusFeedbackMode) -> FocusFeedbackState:
+        if not isinstance(mode, FocusFeedbackMode):
+            raise TypeError("mode must be FocusFeedbackMode")
+        callback = self._set_focus_feedback_mode_callback
+        if callback is None:
+            state = self._disabled_focus_feedback_state()
+        else:
+            state = callback(mode)
+            if not isinstance(state, FocusFeedbackState):
+                raise TypeError("set_focus_feedback_mode must return FocusFeedbackState")
+        if hasattr(self, "operator_window"):
+            self.operator_window.set_focus_feedback_state(state)
+        return state
+
+    def _refresh_focus_feedback_presentation(self) -> None:
+        if not hasattr(self, "operator_window"):
+            return
+        self.operator_window.set_focus_feedback_state(
+            self._current_focus_feedback_state()
+        )
 
     def _set_vt11_ui_config(self, config: Vt11UiConfig) -> None:
         if not isinstance(config, Vt11UiConfig):
@@ -943,6 +1000,7 @@ class MainWindow(QMainWindow):
         self._refresh_distance_presentation()
         self._refresh_aim_point()
         self._refresh_motion_calibration_guide()
+        self._refresh_focus_feedback_presentation()
         now_ns = self._clock_ns()
         for view in self._all_video_views():
             if view.isVisible():
