@@ -19,6 +19,7 @@ from .core import (
 )
 from .runtime import (
     GyroBiasState,
+    ImuAxisMotionState,
     ImuCalibrationCommand,
     ImuCalibrationCommandType,
     ImuCalibrationControls,
@@ -33,6 +34,7 @@ __all__ = [
     "PROTOCOL_TYPE",
     "PROTOCOL_VERSION",
     "GyroBiasState",
+    "ImuAxisMotionState",
     "ImuCalibration",
     "ImuCalibrationCommand",
     "ImuCalibrationCommandType",

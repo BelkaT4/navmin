@@ -329,3 +329,28 @@ def test_raspberry_focus_buzzer_ignores_wrong_peer_invalid_or_busy(
 
     assert not accepted
     assert lgpio.calls == []
+
+
+def test_overview_gy85_service_matches_hardware_contract() -> None:
+    unit = (SYSTEMD_ROOT / "navmin-overview-gy85.service").read_text(encoding="utf-8")
+
+    assert "User=pi" in unit
+    assert "SupplementaryGroups=i2c" in unit
+    assert "WorkingDirectory=/opt/navmin" in unit
+    assert "/usr/bin/python3 /opt/navmin/send_gy85_udp.py" in unit
+    assert "--host 192.168.137.1" in unit
+    assert "--port 8891" in unit
+    assert "--bus 1" in unit
+    assert "Restart=on-failure" in unit
+
+
+def test_production_imu_config_enables_and_pins_overview_gy85_source() -> None:
+    config_path = REPO_ROOT / "config" / "navmin.json"
+    data = json.loads(config_path.read_text(encoding="utf-8"))
+
+    imu = data["imu"]
+    assert imu["enabled"] is True
+    assert imu["bind-address"] == "0.0.0.0"
+    assert imu["port"] == 8891
+    assert imu["expected-source"] == "192.168.137.2"
+    assert imu["calibration-file"] == "calibration/imu.json"

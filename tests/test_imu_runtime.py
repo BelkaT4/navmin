@@ -140,6 +140,149 @@ def test_snapshot_is_immutable_and_exposes_only_valid_corrected_values() -> None
     assert stream.calibration.gyro_bias[0] != 999
 
 
+def _acquire_zero_gyro_bias(stream: ImuStreamState) -> float:
+    for index in range(251):
+        timestamp = index / 50
+        assert stream.accept_datagram(
+            packet(timestamp, gyro=[0.0, 0.0, 0.0]),
+            ("192.0.2.10", 5000),
+            received_at_s=10.0 + timestamp,
+        )
+    state = stream.snapshot(running=True, now_s=15.0)
+    assert state.gyro_bias_state is GyroBiasState.READY
+    return 5.0
+
+
+def test_axis_motion_events_are_axis_specific_and_confirmed() -> None:
+    stream = ImuStreamState()
+    timestamp = _acquire_zero_gyro_bias(stream)
+
+    for rate in (5.0, 5.0, 5.0):
+        timestamp += 0.02
+        assert stream.accept_datagram(
+            packet(timestamp, gyro=[rate, 0.0, 0.0]),
+            ("192.0.2.10", 5000),
+            received_at_s=10.0 + timestamp,
+        )
+
+    moving = stream.snapshot(running=True, now_s=10.0 + timestamp)
+    assert moving.motion_x.moving
+    assert moving.motion_x.direction == 1
+    assert moving.motion_x.started_timestamp_s == pytest.approx(5.02)
+    assert moving.motion_x.redirected_timestamp_s is None
+    assert not moving.motion_y.moving
+    assert moving.motion_y.direction == 0
+
+    for rate in (0.5, 0.5, 0.5):
+        timestamp += 0.02
+        assert stream.accept_datagram(
+            packet(timestamp, gyro=[rate, 0.0, 0.0]),
+            ("192.0.2.10", 5000),
+            received_at_s=10.0 + timestamp,
+        )
+    stopped = stream.snapshot(running=True, now_s=10.0 + timestamp)
+    assert not stopped.motion_x.moving
+    assert stopped.motion_x.direction == 0
+
+    redirect_started = timestamp + 0.02
+    for rate in (-5.0, -5.0, -5.0):
+        timestamp += 0.02
+        assert stream.accept_datagram(
+            packet(timestamp, gyro=[rate, 0.0, 0.0]),
+            ("192.0.2.10", 5000),
+            received_at_s=10.0 + timestamp,
+        )
+    redirected = stream.snapshot(running=True, now_s=10.0 + timestamp)
+    assert redirected.motion_x.moving
+    assert redirected.motion_x.direction == -1
+    assert redirected.motion_x.started_timestamp_s == pytest.approx(redirect_started)
+    assert redirected.motion_x.redirected_timestamp_s == pytest.approx(redirect_started)
+
+
+def test_axis_motion_redirect_requires_confirmed_opposite_rotation() -> None:
+    stream = ImuStreamState()
+    timestamp = _acquire_zero_gyro_bias(stream)
+
+    for _ in range(3):
+        timestamp += 0.02
+        assert stream.accept_datagram(
+            packet(timestamp, gyro=[5.0, 0.0, 0.0]),
+            ("192.0.2.10", 5000),
+            received_at_s=10.0 + timestamp,
+        )
+    baseline = stream.snapshot(running=True, now_s=10.0 + timestamp)
+    assert baseline.motion_x.moving
+    assert baseline.motion_x.direction == 1
+
+    timestamp += 0.02
+    first_opposite = timestamp
+    assert stream.accept_datagram(
+        packet(timestamp, gyro=[-5.0, 0.0, 0.0]),
+        ("192.0.2.10", 5000),
+        received_at_s=10.0 + timestamp,
+    )
+    candidate = stream.snapshot(running=True, now_s=10.0 + timestamp)
+    assert candidate.motion_x.direction == 1
+    assert candidate.motion_x.redirected_timestamp_s is None
+
+    timestamp += 0.02
+    assert stream.accept_datagram(
+        packet(timestamp, gyro=[-5.0, 0.0, 0.0]),
+        ("192.0.2.10", 5000),
+        received_at_s=10.0 + timestamp,
+    )
+    still_candidate = stream.snapshot(running=True, now_s=10.0 + timestamp)
+    assert still_candidate.motion_x.direction == 1
+    assert still_candidate.motion_x.redirected_timestamp_s is None
+
+    timestamp += 0.02
+    assert stream.accept_datagram(
+        packet(timestamp, gyro=[-5.0, 0.0, 0.0]),
+        ("192.0.2.10", 5000),
+        received_at_s=10.0 + timestamp,
+    )
+    redirected = stream.snapshot(running=True, now_s=10.0 + timestamp)
+    assert redirected.motion_x.direction == -1
+    assert redirected.motion_x.redirected_timestamp_s == pytest.approx(first_opposite)
+
+
+def test_axis_motion_events_follow_calibrated_axis_mapping() -> None:
+    stream = ImuStreamState(calibration=ImuCalibration(axes=[2, -1, 3]))
+    timestamp = _acquire_zero_gyro_bias(stream)
+
+    for _ in range(3):
+        timestamp += 0.02
+        assert stream.accept_datagram(
+            packet(timestamp, gyro=[0.0, 6.0, 0.0]),
+            ("192.0.2.10", 5000),
+            received_at_s=10.0 + timestamp,
+        )
+    state = stream.snapshot(running=True, now_s=10.0 + timestamp)
+    assert state.motion_x.moving
+    assert state.motion_x.direction == 1
+    assert not state.motion_y.moving
+
+
+def test_axis_motion_events_fail_closed_when_stream_is_stale() -> None:
+    stream = ImuStreamState()
+    timestamp = _acquire_zero_gyro_bias(stream)
+    for _ in range(3):
+        timestamp += 0.02
+        assert stream.accept_datagram(
+            packet(timestamp, gyro=[5.0, 0.0, 0.0]),
+            ("192.0.2.10", 5000),
+            received_at_s=10.0 + timestamp,
+        )
+    assert stream.snapshot(running=True, now_s=10.0 + timestamp).motion_x.moving
+
+    stale = stream.snapshot(running=True, now_s=10.0 + timestamp + 0.6)
+    assert stale.stale
+    assert not stale.motion_x.moving
+    assert stale.motion_x.direction == 0
+    assert stale.motion_x.started_timestamp_s is None
+    assert stale.motion_x.redirected_timestamp_s is None
+
+
 class FakeSocket:
     def __init__(self) -> None:
         self.bound: tuple[str, int] | None = None
