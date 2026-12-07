@@ -1241,10 +1241,23 @@ def build_application_runtime(
             ),
             experimental_rev6=config.ui.vt11.experimental_rev6,
         )
+    backlash_calibration_runtime = BacklashCalibrationRuntime.load(
+        path=backlash_calibration_path,
+        axes=config.turret.axes,
+    )
+    tracking_backlash_enabled = (
+        imu_runtime is not None and not config.turret.emulate_stm32
+    )
     turret_worker = TurretWorker(
         config.turret,
         config.tracking_control,
         transport_factory=selected_factories.turret_transport_factory,
+        imu_states=(
+            imu_runtime.state_updates if tracking_backlash_enabled else None
+        ),
+        backlash_calibration=(
+            backlash_calibration_runtime if tracking_backlash_enabled else None
+        ),
     )
     motion_calibration_runtime = MotionCalibrationRuntime.load(
         path=motion_calibration_path,
@@ -1254,10 +1267,6 @@ def build_application_runtime(
             CameraRole.STEREO_LEFT: calibration_identity(stereo_calibration),
             CameraRole.STEREO_RIGHT: calibration_identity(stereo_calibration),
         },
-    )
-    backlash_calibration_runtime = BacklashCalibrationRuntime.load(
-        path=backlash_calibration_path,
-        axes=config.turret.axes,
     )
     backlash_calibration_controller = None
     if imu_runtime is not None and not config.turret.emulate_stm32:

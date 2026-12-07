@@ -511,6 +511,8 @@ def test_imu_disabled_does_not_construct_runtime() -> None:
     assert runtime.imu_runtime is None
     assert runtime.imu_states is None
     assert runtime.ui_dependencies.imu_controls is None
+    assert runtime.turret_worker._imu_states is None
+    assert runtime.turret_worker._backlash_calibration is None
 
 
 def test_imu_enabled_constructs_runtime_from_config_and_loaded_calibration() -> None:
@@ -1807,6 +1809,11 @@ def test_backlash_controller_is_composed_only_with_real_stm32_and_enabled_imu(
     assert real.ui_dependencies.start_backlash_calibration is not None
     assert real.ui_dependencies.cancel_backlash_calibration is not None
     assert real.ui_dependencies.backlash_calibration_runtime is real.backlash_calibration_runtime
+    assert real.turret_worker._imu_states is real.imu_runtime.state_updates
+    assert (
+        real.turret_worker._backlash_calibration
+        is real.backlash_calibration_runtime
+    )
 
     simulated_config = replace(
         _config(imu_enabled=True),
@@ -1823,3 +1830,5 @@ def test_backlash_controller_is_composed_only_with_real_stm32_and_enabled_imu(
     assert simulated.ui_dependencies.backlash_calibration_states is None
     assert simulated.ui_dependencies.start_backlash_calibration is None
     assert simulated.ui_dependencies.cancel_backlash_calibration is None
+    assert simulated.turret_worker._imu_states is None
+    assert simulated.turret_worker._backlash_calibration is None

@@ -11,6 +11,11 @@ from dataclasses import dataclass
 from enum import Enum
 from threading import Event, Lock, Thread
 
+from navmin.backlash_calibration import (
+    AxisBacklashDelay,
+    BacklashCalibrationRuntime,
+    axes_identity,
+)
 from navmin.concurrency import InvalidatableLatest, LatestValue
 from navmin.config.models import SerialConfig, TrackingControlConfig, TurretConfig
 from navmin.contracts import (
@@ -27,9 +32,14 @@ from navmin.contracts import (
     TurretState,
 )
 from navmin.diagnostic_logging import emit_event
+from navmin.imu import GyroBiasState, ImuAxisMotionState, ImuRuntimeState
 from navmin.lifecycle import StopToken, stop_and_join
 
-from .controller import ControllerError, TurretController
+from .controller import (
+    ControllerError,
+    TrackingBacklashAxisInput,
+    TurretController,
+)
 from .hal import RelativeMoveLimitError, TurretHal
 from .protocol import ResultCode, TurretStatus
 from .session import (
@@ -142,11 +152,19 @@ class TurretWorker:
         *,
         transport_factory: TransportFactory | None = None,
         cooperative_wait: CooperativeWait = _default_wait,
+        imu_states: LatestValue[ImuRuntimeState] | None = None,
+        backlash_calibration: BacklashCalibrationRuntime | None = None,
     ) -> None:
         if not isinstance(config, TurretConfig):
             raise TypeError("config must be TurretConfig")
         if not isinstance(tracking_control_config, TrackingControlConfig):
             raise TypeError("tracking_control_config must be TrackingControlConfig")
+        if backlash_calibration is not None and not isinstance(
+            backlash_calibration, BacklashCalibrationRuntime
+        ):
+            raise TypeError(
+                "backlash_calibration must be BacklashCalibrationRuntime or None"
+            )
         self._startup_config = config
         self._desired_config = config
         self._startup_tracking_control_config = tracking_control_config
@@ -157,6 +175,8 @@ class TurretWorker:
         )
         self._transport_factory = transport_factory or self._default_transport_factory
         self._cooperative_wait = cooperative_wait
+        self._imu_states = imu_states
+        self._backlash_calibration = backlash_calibration
 
         self._stop_token = StopToken()
         self._thread: Thread | None = None
@@ -1040,9 +1060,11 @@ class TurretWorker:
         self._publish_state(TurretConnectionState.READY)
         return result is not None
 
-    @staticmethod
     def _apply_motion_input(
-        controller: TurretController, revision: int, motion: MotionInput | None
+        self,
+        controller: TurretController,
+        revision: int,
+        motion: MotionInput | None,
     ) -> None:
         if motion is None:
             if controller.control_mode is TurretControlMode.TRACKING:
@@ -1050,9 +1072,49 @@ class TurretWorker:
         elif isinstance(motion, MoveRelativeCommand):
             controller.submit_move_relative(motion)
         elif isinstance(motion, TrackingControlSample):
+            x_input, y_input = self._tracking_backlash_inputs()
+            controller.update_tracking_backlash_inputs(x=x_input, y=y_input)
             controller.submit_tracking_control(revision, motion)
         else:
             controller.continue_tracking_motion(revision)
+
+    def _tracking_backlash_inputs(
+        self,
+    ) -> tuple[TrackingBacklashAxisInput | None, TrackingBacklashAxisInput | None]:
+        if (
+            self._startup_emulate_stm32
+            or self._imu_states is None
+            or self._backlash_calibration is None
+        ):
+            return None, None
+        profile = self._backlash_calibration.profile
+        state = self._imu_states.get()
+        if (
+            profile is None
+            or profile.axes_identity != axes_identity(self._desired_config.axes)
+            or state is None
+            or not state.running
+            or not state.fresh
+            or state.stale
+            or state.gyro_bias_state is not GyroBiasState.READY
+            or not state.orientation_valid
+        ):
+            return None, None
+        return (
+            self._tracking_backlash_axis_input(profile.x, state.motion_x),
+            self._tracking_backlash_axis_input(profile.y, state.motion_y),
+        )
+
+    @staticmethod
+    def _tracking_backlash_axis_input(
+        delay: AxisBacklashDelay, motion: ImuAxisMotionState
+    ) -> TrackingBacklashAxisInput:
+        return TrackingBacklashAxisInput(
+            positive_to_negative_delay_s=delay.positive_to_negative_s,
+            negative_to_positive_delay_s=delay.negative_to_positive_s,
+            motion_direction=motion.direction,
+            motion_redirected_timestamp_s=motion.redirected_timestamp_s,
+        )
 
     def _expire_operator_input_if_stale(self) -> bool:
         if (
