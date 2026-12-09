@@ -1085,14 +1085,18 @@ def test_run_loaded_application_uses_shared_runtime_ui_surface_and_shutdown() ->
         apply_motion_limits_tuning=lambda _config: None,
         tracking_control_config=inputs.config.tracking_control,
         apply_tracking_control_tuning=lambda _config: None,
+        tracking_stereo_left_nominal_hfov_deg=6.1,
         tracking_stereo_left_hfov_deg=6.3,
         apply_tracking_stereo_left_hfov_deg=lambda _value: None,
+        tracking_stereo_right_nominal_hfov_deg=6.2,
         tracking_stereo_right_hfov_deg=6.5,
         apply_tracking_stereo_right_hfov_deg=lambda _value: None,
         tracking_visualization_config=inputs.config.tracking_visualization,
         ui_config=inputs.config.ui,
         vision_processor_selections={},
         apply_vision_processor_selection=lambda _camera, _selection: None,
+        focus_feedback_state_provider=lambda: object(),
+        set_focus_feedback_mode=lambda mode: mode,
     )
 
     class FakeRuntime:
@@ -1135,7 +1139,9 @@ def test_run_loaded_application_uses_shared_runtime_ui_surface_and_shutdown() ->
             kwargs["apply_tracking_control_tuning"]
             is ui_dependencies.apply_tracking_control_tuning
         )
+        assert kwargs["tracking_stereo_left_nominal_hfov_deg"] == pytest.approx(6.1)
         assert kwargs["tracking_stereo_left_hfov_deg"] == pytest.approx(6.3)
+        assert kwargs["tracking_stereo_right_nominal_hfov_deg"] == pytest.approx(6.2)
         assert kwargs["tracking_stereo_right_hfov_deg"] == pytest.approx(6.5)
         assert (
             kwargs["apply_tracking_stereo_left_hfov_deg"]
@@ -1150,6 +1156,14 @@ def test_run_loaded_application_uses_shared_runtime_ui_surface_and_shutdown() ->
             is inputs.config.tracking_visualization
         )
         assert kwargs["ui_config"] is inputs.config.ui
+        assert (
+            kwargs["focus_feedback_state_provider"]
+            is ui_dependencies.focus_feedback_state_provider
+        )
+        assert (
+            kwargs["set_focus_feedback_mode"]
+            is ui_dependencies.set_focus_feedback_mode
+        )
         assert kwargs["persist_ui_config"] is None
         assert kwargs["persist_tracking_visualization"] is None
         assert kwargs["show_diagnostic_clock"] is False
@@ -1421,6 +1435,7 @@ def test_run_loaded_application_persists_all_operator_config_backed_updates_befo
         ),
     )
     selection = VisionProcessorSelection("Vt11VisionProcessor", "thermal")
+    processing_scope = ProcessingScope.MAIN_ONLY
     ui_config = replace(config.ui, show_stereo_right_camera=False)
 
     def apply_pid(value) -> None:
@@ -1442,6 +1457,12 @@ def test_run_loaded_application_persists_all_operator_config_backed_updates_befo
         assert saved_camera.vision_processor_profile == value.profile_name
         applied.append("processor")
 
+    def apply_processing_scope(scope, main_camera) -> None:
+        saved = load_config(config_path)
+        assert main_camera is CameraRole.OVERVIEW
+        assert saved.vision.processing_scope is scope
+        applied.append("processing-scope")
+
     ui_dependencies = SimpleNamespace(
         mediator=object(),
         camera_bindings={},
@@ -1459,6 +1480,8 @@ def test_run_loaded_application_persists_all_operator_config_backed_updates_befo
         apply_tracking_control_tuning=apply_tracking,
         tracking_visualization_config=config.tracking_visualization,
         ui_config=config.ui,
+        vision_processing_scope=config.vision.processing_scope,
+        apply_vision_processing_scope=apply_processing_scope,
         vision_processor_selections={
             CameraRole.OVERVIEW: VisionProcessorSelection(
                 "Legacy14VisionProcessor", "default"
@@ -1483,6 +1506,9 @@ def test_run_loaded_application_persists_all_operator_config_backed_updates_befo
         kwargs["apply_motion_limits_tuning"](limits)
         kwargs["apply_tracking_control_tuning"](tracking)
         kwargs["apply_vision_processor_selection"](CameraRole.OVERVIEW, selection)
+        kwargs["apply_vision_processing_scope"](
+            processing_scope, CameraRole.OVERVIEW
+        )
         kwargs["persist_ui_config"](ui_config)
         return 0
 
@@ -1492,13 +1518,20 @@ def test_run_loaded_application_persists_all_operator_config_backed_updates_befo
         ui_runner=ui_runner,
     )
 
-    assert applied == ["pid", "limits", "tracking", "processor"]
+    assert applied == [
+        "pid",
+        "limits",
+        "tracking",
+        "processor",
+        "processing-scope",
+    ]
     saved = load_config(config_path)
     assert saved.turret.controller == pid
     assert saved.turret.stm32 == limits
     assert saved.tracking_control == tracking
     assert saved.vision.cameras.overview.vision_processor_class == selection.class_name
     assert saved.vision.cameras.overview.vision_processor_profile == selection.profile_name
+    assert saved.vision.processing_scope is processing_scope
     assert saved.ui == ui_config
 
 

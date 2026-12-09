@@ -7,7 +7,7 @@ import logging
 import socket
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from queue import Empty, Full, Queue
 from threading import Lock, Thread
@@ -45,6 +45,9 @@ _ACCEL_FACE_WINDOW_S = 1.0
 _ACCEL_FACE_MAX_GAP_S = 0.15
 _ACCEL_STD_LIMIT_G = 0.025
 _GYRO_STD_LIMIT_DPS = 1.5
+_AXIS_MOTION_START_RATE_DPS = 2.0
+_AXIS_MOTION_STOP_RATE_DPS = 1.0
+_AXIS_MOTION_CONFIRM_SAMPLES = 3
 
 
 class GyroBiasState(StrEnum):
@@ -79,6 +82,117 @@ class ImuSourceIdentity:
 
     host: str
     port: int
+
+
+@dataclass(frozen=True)
+class ImuAxisMotionState:
+    """One platform-axis motion view derived from corrected gyro samples."""
+
+    moving: bool = False
+    direction: int = 0
+    started_timestamp_s: float | None = None
+    redirected_timestamp_s: float | None = None
+
+
+class _AxisMotionTracker:
+    """Single-axis hysteretic motion detector owned by the IMU worker thread."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.moving = False
+        self.direction = 0
+        self.last_direction = 0
+        self.started_timestamp_s: float | None = None
+        self.redirected_timestamp_s: float | None = None
+        self._start_candidate_direction = 0
+        self._start_candidate_timestamp_s: float | None = None
+        self._start_candidate_samples = 0
+        self._redirect_candidate_direction = 0
+        self._redirect_candidate_timestamp_s: float | None = None
+        self._redirect_candidate_samples = 0
+        self._stop_samples = 0
+
+    def advance(self, rate_dps: float, timestamp_s: float) -> None:
+        magnitude = abs(float(rate_dps))
+        direction = 1 if rate_dps > 0 else -1 if rate_dps < 0 else 0
+        if not self.moving:
+            self._redirect_candidate_direction = 0
+            self._redirect_candidate_timestamp_s = None
+            self._redirect_candidate_samples = 0
+            self._stop_samples = 0
+            if magnitude < _AXIS_MOTION_START_RATE_DPS or direction == 0:
+                self._start_candidate_direction = 0
+                self._start_candidate_timestamp_s = None
+                self._start_candidate_samples = 0
+                return
+            if direction != self._start_candidate_direction:
+                self._start_candidate_direction = direction
+                self._start_candidate_timestamp_s = timestamp_s
+                self._start_candidate_samples = 1
+                return
+            self._start_candidate_samples += 1
+            if self._start_candidate_samples < _AXIS_MOTION_CONFIRM_SAMPLES:
+                return
+            started_at = self._start_candidate_timestamp_s
+            assert started_at is not None
+            previous_direction = self.last_direction
+            self.moving = True
+            self.direction = direction
+            self.last_direction = direction
+            self.started_timestamp_s = started_at
+            if previous_direction != 0 and previous_direction != direction:
+                self.redirected_timestamp_s = started_at
+            self._start_candidate_direction = 0
+            self._start_candidate_timestamp_s = None
+            self._start_candidate_samples = 0
+            return
+
+        self._start_candidate_direction = 0
+        self._start_candidate_timestamp_s = None
+        self._start_candidate_samples = 0
+        if magnitude <= _AXIS_MOTION_STOP_RATE_DPS:
+            self._redirect_candidate_direction = 0
+            self._redirect_candidate_timestamp_s = None
+            self._redirect_candidate_samples = 0
+            self._stop_samples += 1
+            if self._stop_samples >= _AXIS_MOTION_CONFIRM_SAMPLES:
+                self.moving = False
+                self.direction = 0
+                self._stop_samples = 0
+            return
+
+        self._stop_samples = 0
+        if magnitude < _AXIS_MOTION_START_RATE_DPS or direction == self.direction:
+            self._redirect_candidate_direction = 0
+            self._redirect_candidate_timestamp_s = None
+            self._redirect_candidate_samples = 0
+            return
+        if direction != self._redirect_candidate_direction:
+            self._redirect_candidate_direction = direction
+            self._redirect_candidate_timestamp_s = timestamp_s
+            self._redirect_candidate_samples = 1
+            return
+        self._redirect_candidate_samples += 1
+        if self._redirect_candidate_samples < _AXIS_MOTION_CONFIRM_SAMPLES:
+            return
+        redirected_at = self._redirect_candidate_timestamp_s
+        assert redirected_at is not None
+        self.direction = direction
+        self.last_direction = direction
+        self.redirected_timestamp_s = redirected_at
+        self._redirect_candidate_direction = 0
+        self._redirect_candidate_timestamp_s = None
+        self._redirect_candidate_samples = 0
+
+    def snapshot(self) -> ImuAxisMotionState:
+        return ImuAxisMotionState(
+            moving=self.moving,
+            direction=self.direction,
+            started_timestamp_s=self.started_timestamp_s,
+            redirected_timestamp_s=self.redirected_timestamp_s,
+        )
 
 
 @dataclass(frozen=True)
@@ -118,6 +232,8 @@ class ImuRuntimeState:
     mag_calibration_sample_count: int = 0
     mag_calibration_octants: int = 0
     calibration_message: str | None = None
+    motion_x: ImuAxisMotionState = field(default_factory=ImuAxisMotionState)
+    motion_y: ImuAxisMotionState = field(default_factory=ImuAxisMotionState)
 
 
 class _UdpSocket(Protocol):
@@ -186,6 +302,8 @@ class ImuStreamState:
         self._calibration_revision = 0
         self._calibration_message: str | None = None
         self._last_error: str | None = None
+        self._motion_x = _AxisMotionTracker()
+        self._motion_y = _AxisMotionTracker()
         self.invalid_packets = 0
         self.duplicate_packets = 0
         self.out_of_order_packets = 0
@@ -265,12 +383,15 @@ class ImuStreamState:
             self._mag_calibration_samples.append(sample)
         self._filter.update(sample, self._calibration)
         self._advance_gyro_bias(sample)
+        self._advance_axis_motion(sample)
         return True
 
     def _begin_stream_session(self, peer: tuple[str, int]) -> None:
         recovered = self._last_receive_s is not None
         interrupted_calibration = bool(self._accel_faces) or self._mag_calibration_active
         self._filter = OrientationFilter()
+        self._motion_x.reset()
+        self._motion_y.reset()
         self._gyro_bias_samples.clear()
         self._recent_samples.clear()
         self._accel_faces.clear()
@@ -328,10 +449,22 @@ class ImuStreamState:
         self._calibration_message = "Гироскоп: смещение рассчитано."
         LOGGER.info("IMU gyro bias acquired")
 
+    def _advance_axis_motion(self, sample: ImuSample) -> None:
+        if self._gyro_bias_state is not GyroBiasState.READY:
+            self._motion_x.reset()
+            self._motion_y.reset()
+            return
+        mapping = axis_matrix(self._calibration.axes)
+        corrected = mapping @ (sample.gyro - self._calibration.gyro_bias)
+        self._motion_x.advance(float(corrected[0]), sample.timestamp)
+        self._motion_y.advance(float(corrected[1]), sample.timestamp)
+
     def restart_gyro_bias_calibration(self) -> None:
         """Restart the existing five-second stationary gyro-bias acquisition."""
         self._gyro_bias_samples.clear()
         self._recent_samples.clear()
+        self._motion_x.reset()
+        self._motion_y.reset()
         self._gyro_bias_state = GyroBiasState.ACQUIRING
         self._calibration = replace(self._calibration, gyro_ready=False)
         self._filter = OrientationFilter()
@@ -521,6 +654,7 @@ class ImuStreamState:
         quaternion = tuple(float(value) for value in self._filter.q)
         relative_quaternion = tuple(float(value) for value in relative)
         euler = tuple(float(value) for value in euler_degrees(relative))
+        motion_valid = fresh and self._gyro_bias_state is GyroBiasState.READY
         return ImuRuntimeState(
             running=running,
             fresh=fresh,
@@ -559,6 +693,8 @@ class ImuStreamState:
                 else 0
             ),
             calibration_message=self._calibration_message,
+            motion_x=(self._motion_x.snapshot() if motion_valid else ImuAxisMotionState()),
+            motion_y=(self._motion_y.snapshot() if motion_valid else ImuAxisMotionState()),
         )
 
 
@@ -795,6 +931,7 @@ class ImuRuntime:
 
 __all__ = [
     "GyroBiasState",
+    "ImuAxisMotionState",
     "ImuCalibrationCommand",
     "ImuCalibrationCommandType",
     "ImuCalibrationControls",

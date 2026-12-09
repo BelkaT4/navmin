@@ -9,6 +9,7 @@ from threading import Event
 from time import monotonic
 from typing import Any
 
+from navmin.config.models import RtpJpegSourceConfig
 from navmin.contracts import CameraRole, CameraSessionStarted, CameraState, FramePacket
 from navmin.launcher import LoadedApplicationInputs
 from navmin.vision.camera_source import create_camera_source
@@ -18,7 +19,11 @@ from navmin.vision.gstreamer_source import (
     GStreamerRtspSource,
     initialize_gstreamer_runtime,
 )
-from navmin.vision.pipeline import stereo_left_corrector, stereo_right_corrector
+from navmin.vision.pipeline import (
+    build_precorrected_working_frame_corrector,
+    stereo_left_corrector,
+    stereo_right_corrector,
+)
 from navmin.vision.stereo_pairing import StereoPairer
 from navmin.vision.stereo_timestamp_pairing import TimestampStereoPairer
 
@@ -26,6 +31,28 @@ from .stereo_runtime import StereoRuntimeDiagnostics, StereoRuntimeDiagnosticSna
 
 _POLL_INTERVAL_S = 0.05
 _SHUTDOWN_TIMEOUT_S = 2.0
+
+
+def _preflight_corrector(
+    *,
+    camera: CameraRole,
+    camera_config,
+    source_factory: SourceFactory,
+    stereo_calibration,
+):
+    if (
+        source_factory is create_camera_source
+        and isinstance(camera_config.source, RtpJpegSourceConfig)
+    ):
+        return build_precorrected_working_frame_corrector(
+            camera,
+            stereo_calibration=stereo_calibration,
+        )
+    if camera is CameraRole.STEREO_LEFT:
+        return stereo_left_corrector(stereo_calibration)
+    if camera is CameraRole.STEREO_RIGHT:
+        return stereo_right_corrector(stereo_calibration)
+    raise ValueError(f"unsupported stereo preflight camera: {camera.value}")
 
 
 class StereoHardwarePreflightError(RuntimeError):
@@ -210,14 +237,24 @@ def build_stereo_preflight_components(
     left_worker = build_camera_worker(
         camera=CameraRole.STEREO_LEFT,
         config=replace(left_config, processing_enabled=False),
-        corrector=stereo_left_corrector(inputs.stereo_calibration),
+        corrector=_preflight_corrector(
+            camera=CameraRole.STEREO_LEFT,
+            camera_config=left_config,
+            source_factory=left_source_factory,
+            stereo_calibration=inputs.stereo_calibration,
+        ),
         source_factory=left_source_factory,
         corrected_frame_sink=sink,
     )
     right_worker = build_camera_worker(
         camera=CameraRole.STEREO_RIGHT,
         config=replace(right_config, processing_enabled=False),
-        corrector=stereo_right_corrector(inputs.stereo_calibration),
+        corrector=_preflight_corrector(
+            camera=CameraRole.STEREO_RIGHT,
+            camera_config=right_config,
+            source_factory=right_source_factory,
+            stereo_calibration=inputs.stereo_calibration,
+        ),
         source_factory=right_source_factory,
         corrected_frame_sink=sink,
     )

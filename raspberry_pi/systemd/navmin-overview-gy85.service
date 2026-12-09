@@ -1,0 +1,16 @@
+[Unit]
+Description=NavMin Overview GY-85 Telemetry Sender
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=pi
+SupplementaryGroups=i2c
+WorkingDirectory=/opt/navmin
+ExecStart=/usr/bin/python3 /opt/navmin/send_gy85_udp.py --host 192.168.137.1 --port 8891 --bus 1
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

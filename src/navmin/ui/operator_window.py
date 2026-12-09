@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QKeyEvent
+from PyQt6.QtGui import QHideEvent, QKeyEvent
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -37,6 +37,7 @@ from navmin.config.models import (
     MouseButtonBindingConfig,
     OperatorInputConfig,
     PidControllerConfig,
+    ProcessingScope,
     Stm32Config,
     TrackingControlConfig,
     TrackingVisualizationConfig,
@@ -44,6 +45,10 @@ from navmin.config.models import (
 )
 from navmin.contracts import CameraRole, CameraStatus, TurretControlMode, TurretState
 from navmin.core import AxisTrackingEstimate, TrackingEstimatorDiagnostics
+from navmin.vision.focus_feedback import (
+    FocusFeedbackMode,
+    FocusFeedbackState,
+)
 from navmin.vision.processor import (
     DEFAULT_VISION_PROCESSOR_CLASS,
     VT11_VISION_PROCESSOR_CLASS,
@@ -119,13 +124,21 @@ class OperatorWindow(QWidget):
         on_tracking_visualization_changed: Callable[[TrackingVisualizationConfig], None],
         vt11_ui_config: Vt11UiConfig,
         on_vt11_ui_config_changed: Callable[[Vt11UiConfig], None],
+        vision_processing_scope: ProcessingScope,
+        on_vision_processing_scope_changed: Callable[[ProcessingScope], None],
+        focus_feedback_state: FocusFeedbackState,
+        on_focus_feedback_mode_changed: (
+            Callable[[FocusFeedbackMode], FocusFeedbackState] | None
+        ),
         operator_input_config: OperatorInputConfig,
         on_operator_input_config_changed: Callable[[OperatorInputConfig], None],
         on_capture_input_binding: Callable[[str, int], None],
         use_camera_time_for_tracking: bool,
         on_use_camera_time_for_tracking_changed: Callable[[bool], None],
+        tracking_stereo_left_nominal_hfov_deg: float | None = None,
         tracking_stereo_left_hfov_deg: float | None = None,
         on_apply_tracking_stereo_left_hfov_deg: Callable[[float], None] | None = None,
+        tracking_stereo_right_nominal_hfov_deg: float | None = None,
         tracking_stereo_right_hfov_deg: float | None = None,
         on_apply_tracking_stereo_right_hfov_deg: Callable[[float], None] | None = None,
         vision_processor_selections: Mapping[CameraRole, VisionProcessorSelection] | None = None,
@@ -138,6 +151,7 @@ class OperatorWindow(QWidget):
         ),
         on_show_motion_calibration: Callable[[], None] | None = None,
         on_show_video_latency_calibration: Callable[[], None] | None = None,
+        on_show_backlash_calibration: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(owner, Qt.WindowType.Tool)
         self._on_toggle_fullscreen = on_toggle_fullscreen
@@ -155,18 +169,33 @@ class OperatorWindow(QWidget):
         self._aiming_config = aiming_config
         self._on_apply_aiming_tuning = on_apply_aiming_tuning
         self._tracking_stereo_left_hfov_deg = tracking_stereo_left_hfov_deg
+        self._tracking_stereo_left_nominal_hfov_deg = (
+            tracking_stereo_left_hfov_deg
+            if tracking_stereo_left_nominal_hfov_deg is None
+            else tracking_stereo_left_nominal_hfov_deg
+        )
         self._on_apply_tracking_stereo_left_hfov_deg = (
             on_apply_tracking_stereo_left_hfov_deg
         )
         self._tracking_stereo_right_hfov_deg = tracking_stereo_right_hfov_deg
+        self._tracking_stereo_right_nominal_hfov_deg = (
+            tracking_stereo_right_hfov_deg
+            if tracking_stereo_right_nominal_hfov_deg is None
+            else tracking_stereo_right_nominal_hfov_deg
+        )
         self._on_apply_tracking_stereo_right_hfov_deg = (
             on_apply_tracking_stereo_right_hfov_deg
         )
+        if not isinstance(focus_feedback_state, FocusFeedbackState):
+            raise TypeError("focus_feedback_state must be FocusFeedbackState")
+        self._focus_feedback_state = focus_feedback_state
+        self._on_focus_feedback_mode_changed = on_focus_feedback_mode_changed
         self._tracking_visualization_config = tracking_visualization_config
         self._on_tracking_visualization_changed = on_tracking_visualization_changed
         self._vt11_ui_config = vt11_ui_config
         self._on_vt11_ui_config_changed = on_vt11_ui_config_changed
         self._syncing_vt11_ui = False
+        self._on_vision_processing_scope_changed = on_vision_processing_scope_changed
         self._operator_input_config = operator_input_config
         self._on_operator_input_config_changed = on_operator_input_config_changed
         self._on_capture_input_binding = on_capture_input_binding
@@ -179,6 +208,7 @@ class OperatorWindow(QWidget):
         self._available_cameras = set(available_cameras)
         self._on_show_motion_calibration = on_show_motion_calibration
         self._on_show_video_latency_calibration = on_show_video_latency_calibration
+        self._on_show_backlash_calibration = on_show_backlash_calibration
         self._syncing_tracking_visualization = False
 
         self.setWindowTitle("NavMin — настройки")
@@ -230,7 +260,8 @@ class OperatorWindow(QWidget):
         self._build_motion_limits_controls(stm32_config)
         self._build_tracking_controls(tracking_control_config, aiming_config)
         self._build_visualization_controls(tracking_visualization_config)
-        self._build_detector_controls()
+        self._build_detector_controls(vision_processing_scope)
+        self._build_focus_feedback_controls()
         self._build_vt11_controls(vt11_ui_config)
         self._build_input_controls(operator_input_config)
         self._build_diagnostics_controls()
@@ -239,6 +270,24 @@ class OperatorWindow(QWidget):
 
         self.setMinimumSize(720, 560)
         self.resize(880, 720)
+
+    def _build_focus_feedback_controls(self) -> None:
+        self.focus_left_button = QPushButton("Фокус: левая")
+        self.focus_left_button.setCheckable(True)
+        self.focus_left_button.clicked.connect(
+            lambda _checked=False: self._toggle_focus_feedback(FocusFeedbackMode.LEFT)
+        )
+        self.focus_right_button = QPushButton("Фокус: правая")
+        self.focus_right_button.setCheckable(True)
+        self.focus_right_button.clicked.connect(
+            lambda _checked=False: self._toggle_focus_feedback(FocusFeedbackMode.RIGHT)
+        )
+        self.focus_right_button.setEnabled(
+            CameraRole.STEREO_RIGHT in self._available_cameras
+        )
+        self.focus_status_label = QLabel()
+        self.focus_status_label.setWordWrap(True)
+        self.set_focus_feedback_state(self._focus_feedback_state)
 
     def _build_pid_controls(self, config: PidControllerConfig) -> None:
         self.pid_inputs = {
@@ -341,7 +390,12 @@ class OperatorWindow(QWidget):
         self.tracking_error_label.setWordWrap(True)
         self.tracking_hfov_inputs: dict[CameraRole, QDoubleSpinBox] = {}
         self.tracking_hfov_apply_buttons: dict[CameraRole, QPushButton] = {}
+        self.tracking_hfov_reset_buttons: dict[CameraRole, QPushButton] = {}
         self.tracking_hfov_status_labels: dict[CameraRole, QLabel] = {}
+        self._tracking_hfov_nominal_deg = {
+            CameraRole.STEREO_LEFT: self._tracking_stereo_left_nominal_hfov_deg,
+            CameraRole.STEREO_RIGHT: self._tracking_stereo_right_nominal_hfov_deg,
+        }
         hfov_specs = (
             (
                 CameraRole.STEREO_LEFT,
@@ -375,21 +429,26 @@ class OperatorWindow(QWidget):
             button.clicked.connect(
                 lambda _checked=False, role=camera: self._apply_tracking_hfov_tuning(role)
             )
+            reset_button = QPushButton("Сбросить к калибровочному")
+            reset_button.clicked.connect(
+                lambda _checked=False, role=camera: self._reset_tracking_hfov_tuning(role)
+            )
             available = value is not None and callback is not None
             field.setEnabled(available)
             button.setEnabled(available)
-            status = QLabel(
-                "HFOV наведения: —"
-                if value is None
-                else f"HFOV наведения: {value:.3f}°"
-            )
+            reset_button.setEnabled(available)
+            status = QLabel(self._tracking_hfov_status_text(camera, value))
             status.setWordWrap(True)
             self.tracking_hfov_inputs[camera] = field
             self.tracking_hfov_apply_buttons[camera] = button
+            self.tracking_hfov_reset_buttons[camera] = reset_button
             self.tracking_hfov_status_labels[camera] = status
         # Compatibility aliases retained for existing Left-side tests/callers.
         self.tracking_hfov_input = self.tracking_hfov_inputs[CameraRole.STEREO_LEFT]
         self.tracking_hfov_apply_button = self.tracking_hfov_apply_buttons[
+            CameraRole.STEREO_LEFT
+        ]
+        self.tracking_hfov_reset_button = self.tracking_hfov_reset_buttons[
             CameraRole.STEREO_LEFT
         ]
         self.tracking_hfov_status_label = self.tracking_hfov_status_labels[
@@ -414,7 +473,21 @@ class OperatorWindow(QWidget):
             self._apply_tracking_visualization
         )
 
-    def _build_detector_controls(self) -> None:
+    def _build_detector_controls(self, processing_scope: ProcessingScope) -> None:
+        self.detector_main_camera_only_checkbox = QCheckBox(
+            "Запускать детектор только на большой камере"
+        )
+        self.detector_main_camera_only_checkbox.setChecked(
+            processing_scope is ProcessingScope.MAIN_ONLY
+        )
+        self.detector_main_camera_only_checkbox.setToolTip(
+            "При включении тяжёлая обработка Vision работает только для "
+            "камеры, которая показана в большом окне. Видео на остальных "
+            "камерах продолжает обновляться."
+        )
+        self.detector_main_camera_only_checkbox.stateChanged.connect(
+            self._apply_vision_processing_scope
+        )
         self.detector_controls: dict[CameraRole, dict[str, object]] = {}
         for camera in _CAMERA_ORDER:
             selection = self._vision_processor_selections.get(camera)
@@ -464,6 +537,14 @@ class OperatorWindow(QWidget):
                 "apply": apply_button,
                 "status": status,
             }
+
+    def _apply_vision_processing_scope(self, _state: int = 0) -> None:
+        scope = (
+            ProcessingScope.MAIN_ONLY
+            if self.detector_main_camera_only_checkbox.isChecked()
+            else ProcessingScope.MAIN_AND_PREVIEW
+        )
+        self._on_vision_processing_scope_changed(scope)
 
     @staticmethod
     def _populate_profile_combo(
@@ -740,6 +821,16 @@ class OperatorWindow(QWidget):
             self.video_latency_calibration_button.clicked.connect(
                 self._on_show_video_latency_calibration
             )
+        self.backlash_calibration_button = QPushButton(
+            "АВТОМАТИЧЕСКАЯ КАЛИБРОВКА ЛЮФТА"
+        )
+        self.backlash_calibration_button.setEnabled(
+            self._on_show_backlash_calibration is not None
+        )
+        if self._on_show_backlash_calibration is not None:
+            self.backlash_calibration_button.clicked.connect(
+                self._on_show_backlash_calibration
+            )
         self.fullscreen_button = QPushButton()
         self.fullscreen_button.clicked.connect(self._on_toggle_fullscreen)
         self.exit_button = QPushButton("Выход")
@@ -823,6 +914,20 @@ class OperatorWindow(QWidget):
         )
         right_note.setWordWrap(True)
         layout.addWidget(right_note)
+
+        focus_group = QGroupBox("Оптический фокус")
+        focus_layout = QGridLayout(focus_group)
+        focus_layout.addWidget(self.focus_left_button, 0, 0)
+        focus_layout.addWidget(self.focus_right_button, 0, 1)
+        focus_layout.addWidget(self.focus_status_label, 1, 0, 1, 2)
+        focus_note = QLabel(
+            "Повторное нажатие активной кнопки выключает фокус. "
+            "При скрытии окна настроек фокус автоматически отключается."
+        )
+        focus_note.setWordWrap(True)
+        focus_layout.addWidget(focus_note, 2, 0, 1, 2)
+        layout.addWidget(focus_group)
+
         layout.addStretch(1)
         return page
 
@@ -903,6 +1008,13 @@ class OperatorWindow(QWidget):
             detector_layout.addWidget(controls["profile"], row, 2)
             detector_layout.addWidget(controls["apply"], row, 3)
             detector_layout.addWidget(controls["status"], row, 4)
+        detector_layout.addWidget(
+            self.detector_main_camera_only_checkbox,
+            len(_CAMERA_ORDER) + 1,
+            0,
+            1,
+            5,
+        )
         layout.addWidget(detector_group)
 
         vt11_selection_group = QGroupBox("VT11 — выбор цели")
@@ -953,7 +1065,7 @@ class OperatorWindow(QWidget):
             reset_layout.addWidget(self.aim_point_reset_buttons[camera])
         layout.addWidget(reset_row)
 
-        self.control_hfov_group = QGroupBox("HFOV наведения")
+        self.control_hfov_group = QGroupBox("Поправка HFOV наведения")
         hfov_layout = QGridLayout(self.control_hfov_group)
         for row, (camera, label) in enumerate(
             (
@@ -961,22 +1073,33 @@ class OperatorWindow(QWidget):
                 (CameraRole.STEREO_RIGHT, "Stereo Right"),
             )
         ):
-            base_row = row * 3
+            base_row = row * 4
             hfov_layout.addWidget(QLabel(f"HFOV {label}"), base_row, 0)
             hfov_layout.addWidget(self.tracking_hfov_inputs[camera], base_row, 1)
             hfov_layout.addWidget(
                 self.tracking_hfov_apply_buttons[camera], base_row + 1, 0, 1, 2
             )
             hfov_layout.addWidget(
-                self.tracking_hfov_status_labels[camera], base_row + 2, 0, 1, 2
+                self.tracking_hfov_reset_buttons[camera], base_row + 2, 0, 1, 2
+            )
+            hfov_layout.addWidget(
+                self.tracking_hfov_status_labels[camera], base_row + 3, 0, 1, 2
             )
         self.hfov_error_label = QLabel("")
         self.hfov_error_label.setWordWrap(True)
-        hfov_layout.addWidget(self.hfov_error_label, 6, 0, 1, 2)
+        hfov_layout.addWidget(self.hfov_error_label, 8, 0, 1, 2)
         layout.addWidget(self.control_hfov_group)
 
         layout.addWidget(self.motion_calibration_button)
+        layout.addWidget(self.backlash_calibration_button)
         layout.addWidget(self.video_latency_calibration_button)
+        if self._on_show_backlash_calibration is None:
+            note = QLabel(
+                "Автоматическая калибровка люфта доступна только при включённом "
+                "GY-85 и реальном STM32."
+            )
+            note.setWordWrap(True)
+            layout.addWidget(note)
         if self._on_show_video_latency_calibration is None:
             note = QLabel(
                 "Калибровка задержки видео доступна только с "
@@ -1306,7 +1429,25 @@ class OperatorWindow(QWidget):
             self._tracking_stereo_right_hfov_deg = value
         self.hfov_error_label.clear()
         self.tracking_hfov_status_labels[camera].setText(
-            f"HFOV наведения применён: {value:.3f}°"
+            self._tracking_hfov_status_text(camera, value)
+        )
+
+    def _reset_tracking_hfov_tuning(self, camera: CameraRole) -> None:
+        nominal = self._tracking_hfov_nominal_deg[camera]
+        if nominal is None:
+            return
+        self.tracking_hfov_inputs[camera].setValue(nominal)
+        self._apply_tracking_hfov_tuning(camera)
+
+    def _tracking_hfov_status_text(
+        self, camera: CameraRole, effective_hfov_deg: float | None
+    ) -> str:
+        nominal = self._tracking_hfov_nominal_deg[camera]
+        if nominal is None or effective_hfov_deg is None:
+            return "Калибровочный HFOV: —\nHFOV наведения: —"
+        return (
+            f"Калибровочный HFOV: {nominal:.3f}°\n"
+            f"HFOV наведения: {effective_hfov_deg:.3f}°"
         )
 
     def _detector_changed(self, camera: CameraRole) -> None:
@@ -1616,6 +1757,63 @@ class OperatorWindow(QWidget):
         self.mode_label.setText(f"Режим: {mode}")
         self.motor_label.setText(f"Мотор: {state.motor_state.value.upper()}")
 
+    def _toggle_focus_feedback(self, requested_mode: FocusFeedbackMode) -> None:
+        callback = self._on_focus_feedback_mode_changed
+        if callback is None:
+            return
+        current = self._focus_feedback_state.mode
+        next_mode = (
+            FocusFeedbackMode.OFF if current is requested_mode else requested_mode
+        )
+        self.set_focus_feedback_state(callback(next_mode))
+
+    def set_focus_feedback_state(self, state: FocusFeedbackState) -> None:
+        if not isinstance(state, FocusFeedbackState):
+            raise TypeError("state must be FocusFeedbackState")
+        self._focus_feedback_state = state
+        if hasattr(self, "focus_left_button"):
+            self.focus_left_button.setChecked(state.mode is FocusFeedbackMode.LEFT)
+            self.focus_left_button.setEnabled(
+                self._on_focus_feedback_mode_changed is not None
+            )
+        if hasattr(self, "focus_right_button"):
+            right_available = CameraRole.STEREO_RIGHT in self._available_cameras
+            self.focus_right_button.setChecked(state.mode is FocusFeedbackMode.RIGHT)
+            self.focus_right_button.setEnabled(
+                right_available
+                and self._on_focus_feedback_mode_changed is not None
+            )
+        if not hasattr(self, "focus_status_label"):
+            return
+        sample = state.latest_sample
+        if state.mode is FocusFeedbackMode.OFF:
+            self.focus_status_label.setText(
+                "Фокус: ВЫКЛ | текущий: — | лучший: — | — %"
+            )
+            return
+        camera_label = (
+            "левая"
+            if state.mode is FocusFeedbackMode.LEFT
+            else "правая"
+        )
+        if sample is None:
+            self.focus_status_label.setText(
+                f"Фокус: {camera_label} | ожидание кадра"
+            )
+            return
+        self.focus_status_label.setText(
+            "Фокус: "
+            f"{camera_label} | текущий: {sample.smoothed_score:.1f} | "
+            f"лучший: {sample.best_score:.1f} | "
+            f"{sample.relative_score * 100.0:.1f} %"
+        )
+
+    def _stop_focus_feedback(self) -> None:
+        callback = self._on_focus_feedback_mode_changed
+        if callback is None or self._focus_feedback_state.mode is FocusFeedbackMode.OFF:
+            return
+        self.set_focus_feedback_state(callback(FocusFeedbackMode.OFF))
+
     def set_aim_point_selection_state(self, active: bool) -> None:
         self.aim_point_button.setText(
             "ПРИЦЕЛЬНАЯ ТОЧКА — НАСТРОЙКА" if active else "ПРИЦЕЛЬНАЯ ТОЧКА"
@@ -1624,6 +1822,10 @@ class OperatorWindow(QWidget):
     def set_fullscreen_state(self, fullscreen: bool) -> None:
         state = "ВКЛ" if fullscreen else "ВЫКЛ"
         self.fullscreen_button.setText(f"Полноэкранный режим: {state}")
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        self._stop_focus_feedback()
+        super().hideEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape:

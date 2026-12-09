@@ -8,6 +8,7 @@ from time import monotonic, sleep
 import numpy as np
 import pytest
 
+import navmin.application as application_module
 from navmin.application import (
     ApplicationFactories,
     ApplicationShutdownError,
@@ -59,6 +60,9 @@ from navmin.motion_calibration import MotionProfile
 from navmin.turret.protocol import CommandCode
 from navmin.turret.simulator import FakeStm32Endpoint, FakeTransport
 from navmin.turret.worker import TurretWorker
+from navmin.vision.camera_source import create_camera_source
+from navmin.vision.focus_buzzer import FocusBuzzerTransport
+from navmin.vision.focus_feedback import FocusFeedbackMode
 from navmin.vision.gstreamer_source import (
     GStreamerRtpJpegSource,
     GStreamerRtspSource,
@@ -76,7 +80,12 @@ IDENTITY_3X3 = (
 )
 
 
-def _camera(port: int, *, enabled: bool = True) -> CameraConfig:
+def _camera(
+    port: int,
+    *,
+    enabled: bool = True,
+    processing_enabled: bool = False,
+) -> CameraConfig:
     return CameraConfig(
         enabled=enabled,
         source=RtpJpegSourceConfig(
@@ -84,14 +93,18 @@ def _camera(port: int, *, enabled: bool = True) -> CameraConfig:
             port=port,
             buffer_size=1,
         ),
-        processing_enabled=False,
+        processing_enabled=processing_enabled,
         vision_processor_class="Legacy14VisionProcessor",
         vision_processor_profile="default",
     )
 
 
-def _overview_camera(port: int) -> OverviewCameraConfig:
-    camera = _camera(port)
+def _overview_camera(
+    port: int,
+    *,
+    processing_enabled: bool = False,
+) -> OverviewCameraConfig:
+    camera = _camera(port, processing_enabled=processing_enabled)
     return OverviewCameraConfig(
         enabled=camera.enabled,
         source=camera.source,
@@ -135,6 +148,12 @@ def _config(
     stereo_right_enabled: bool = False,
     stereo_enabled: bool = False,
     imu_enabled: bool = False,
+    overview_processing_enabled: bool = False,
+    stereo_left_processing_enabled: bool = False,
+    stereo_right_processing_enabled: bool = False,
+    processing_scope: ProcessingScope = ProcessingScope.MAIN_AND_PREVIEW,
+    default_camera: CameraRole = CameraRole.OVERVIEW,
+    opencv_threads: int = 4,
 ) -> AppConfig:
     center = AimPointConfig(x_px=None, y_px=None)
     axis = AxisMechanicsConfig(
@@ -146,11 +165,22 @@ def _config(
     return AppConfig(
         schema_version=7,
         vision=VisionConfig(
-            processing_scope=ProcessingScope.MAIN_AND_PREVIEW,
+            processing_scope=processing_scope,
             cameras=CamerasConfig(
-                overview=_overview_camera(8888),
-                stereo_left=_camera(8889, enabled=stereo_left_enabled),
-                stereo_right=_camera(8890, enabled=stereo_right_enabled),
+                overview=_overview_camera(
+                    8888,
+                    processing_enabled=overview_processing_enabled,
+                ),
+                stereo_left=_camera(
+                    8889,
+                    enabled=stereo_left_enabled,
+                    processing_enabled=stereo_left_processing_enabled,
+                ),
+                stereo_right=_camera(
+                    8890,
+                    enabled=stereo_right_enabled,
+                    processing_enabled=stereo_right_processing_enabled,
+                ),
             ),
             distance=VisionDistanceConfig(
                 source=DistanceSource.MANUAL,
@@ -165,6 +195,7 @@ def _config(
             ),
             camera_stale_timeout_ms=500,
             simulation_mode=False,
+            opencv_threads=opencv_threads,
         ),
         aiming=AimingConfig(
             target_lost_timeout_ms=500,
@@ -210,7 +241,7 @@ def _config(
             emulate_stm32=False,
         ),
         ui=UiConfig(
-            default_camera=CameraRole.OVERVIEW,
+            default_camera=default_camera,
             show_fps=False,
             show_stereo_right_diagnostics=False,
             show_stereo_right_camera=True,
@@ -259,13 +290,120 @@ def _stereo_calibration() -> StereoCalibration:
     )
 
 
+def test_runtime_rtp_production_source_uses_precorrected_working_frame(monkeypatch) -> None:
+    sentinel = object()
+    calls: list[CameraRole] = []
+
+    def build_precorrected(camera, **_kwargs):
+        calls.append(camera)
+        return sentinel
+
+    monkeypatch.setattr(
+        application_module,
+        "build_precorrected_working_frame_corrector",
+        build_precorrected,
+    )
+    monkeypatch.setattr(
+        application_module,
+        "stereo_left_corrector",
+        lambda _calibration: pytest.fail("production RTP must not remap on the PC"),
+    )
+
+    actual = application_module._runtime_camera_corrector(
+        camera=CameraRole.STEREO_LEFT,
+        camera_config=_camera(8889),
+        source_factory=create_camera_source,
+        stereo_calibration=_stereo_calibration(),
+    )
+
+    assert actual is sentinel
+    assert calls == [CameraRole.STEREO_LEFT]
+
+
+def test_runtime_injected_rtp_source_keeps_pc_side_correction(monkeypatch) -> None:
+    sentinel = object()
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        application_module,
+        "build_precorrected_working_frame_corrector",
+        lambda *_args, **_kwargs: pytest.fail("injected source must keep PC correction"),
+    )
+    monkeypatch.setattr(
+        application_module,
+        "stereo_left_corrector",
+        lambda _calibration: calls.append("raw") or sentinel,
+    )
+
+    actual = application_module._runtime_camera_corrector(
+        camera=CameraRole.STEREO_LEFT,
+        camera_config=_camera(8889),
+        source_factory=lambda _config: InMemoryFrameSource(),
+        stereo_calibration=_stereo_calibration(),
+    )
+
+    assert actual is sentinel
+    assert calls == ["raw"]
+
+
+def test_runtime_rtsp_source_keeps_pc_side_correction(monkeypatch) -> None:
+    sentinel = object()
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        application_module,
+        "build_precorrected_working_frame_corrector",
+        lambda *_args, **_kwargs: pytest.fail("RTSP must keep PC correction"),
+    )
+    monkeypatch.setattr(
+        application_module,
+        "stereo_left_corrector",
+        lambda _calibration: calls.append("raw") or sentinel,
+    )
+
+    actual = application_module._runtime_camera_corrector(
+        camera=CameraRole.STEREO_LEFT,
+        camera_config=replace(
+            _camera(8889),
+            source=_rtsp_camera("rtsp://camera/stream").source,
+        ),
+        source_factory=create_camera_source,
+        stereo_calibration=_stereo_calibration(),
+    )
+
+    assert actual is sentinel
+    assert calls == ["raw"]
+
+
+class _FakeFocusBuzzerTransport(FocusBuzzerTransport):
+    def __init__(self) -> None:
+        self.samples = []
+        self.closed = False
+
+    def send_sample(self, sample) -> bool:
+        if self.closed:
+            return False
+        self.samples.append(sample)
+        return True
+
+    def close(self) -> None:
+        self.closed = True
+
+
 def _injected_runtime(
     *,
     stereo_left_enabled: bool = True,
     stereo_right_enabled: bool = False,
     stereo_enabled: bool = False,
     imu_enabled: bool = False,
+    overview_processing_enabled: bool = False,
+    stereo_left_processing_enabled: bool = False,
+    stereo_right_processing_enabled: bool = False,
+    processing_scope: ProcessingScope = ProcessingScope.MAIN_AND_PREVIEW,
+    default_camera: CameraRole = CameraRole.OVERVIEW,
+    opencv_threads: int = 4,
     imu_runtime_factory=ImuRuntime,
+    focus_buzzer_transport_factory=None,
     camera_motion_control_roles: frozenset[CameraRole] | None = None,
 ):
     sources = {
@@ -275,6 +413,9 @@ def _injected_runtime(
     if stereo_right_enabled:
         sources[CameraRole.STEREO_RIGHT] = InMemoryFrameSource()
     endpoint = FakeStm32Endpoint()
+    focus_buzzer_transport = _FakeFocusBuzzerTransport()
+    if focus_buzzer_transport_factory is None:
+        focus_buzzer_transport_factory = lambda: focus_buzzer_transport
 
     def overview_factory(_config: CameraConfig) -> InMemoryFrameSource:
         return sources[CameraRole.OVERVIEW]
@@ -298,6 +439,12 @@ def _injected_runtime(
             stereo_right_enabled=stereo_right_enabled,
             stereo_enabled=stereo_enabled,
             imu_enabled=imu_enabled,
+            overview_processing_enabled=overview_processing_enabled,
+            stereo_left_processing_enabled=stereo_left_processing_enabled,
+            stereo_right_processing_enabled=stereo_right_processing_enabled,
+            processing_scope=processing_scope,
+            default_camera=default_camera,
+            opencv_threads=opencv_threads,
         ),
         overview_calibration=_overview_calibration(),
         stereo_calibration=_stereo_calibration(),
@@ -307,6 +454,7 @@ def _injected_runtime(
             stereo_right_source_factory=stereo_right_factory,
             turret_transport_factory=transport_factory,
             imu_runtime_factory=imu_runtime_factory,
+            focus_buzzer_transport_factory=focus_buzzer_transport_factory,
         ),
         camera_motion_control_roles=camera_motion_control_roles,
     )
@@ -363,6 +511,8 @@ def test_imu_disabled_does_not_construct_runtime() -> None:
     assert runtime.imu_runtime is None
     assert runtime.imu_states is None
     assert runtime.ui_dependencies.imu_controls is None
+    assert runtime.turret_worker._imu_states is None
+    assert runtime.turret_worker._backlash_calibration is None
 
 
 def test_imu_enabled_constructs_runtime_from_config_and_loaded_calibration() -> None:
@@ -643,6 +793,155 @@ def test_stereo_right_enabled_is_owned_observable_and_wired_for_targeting() -> N
     assert runtime.mediator._vision_processing_enabled[CameraRole.STEREO_RIGHT] is False
 
 
+def test_processing_scope_main_and_preview_preserves_configured_processing() -> None:
+    runtime, _sources, _endpoint = _injected_runtime(
+        stereo_right_enabled=True,
+        overview_processing_enabled=True,
+        stereo_left_processing_enabled=True,
+        stereo_right_processing_enabled=True,
+        processing_scope=ProcessingScope.MAIN_AND_PREVIEW,
+    )
+
+    assert runtime.overview_worker.pipeline._processing_enabled
+    assert runtime.stereo_left_worker.pipeline._processing_enabled
+    assert runtime.stereo_right_worker is not None
+    assert runtime.stereo_right_worker.pipeline._processing_enabled
+
+
+def test_processing_scope_main_only_follows_main_camera_without_restarting_workers() -> None:
+    runtime, _sources, _endpoint = _injected_runtime(
+        stereo_right_enabled=True,
+        overview_processing_enabled=True,
+        stereo_left_processing_enabled=True,
+        stereo_right_processing_enabled=True,
+        processing_scope=ProcessingScope.MAIN_ONLY,
+    )
+
+    assert runtime.overview_worker.pipeline._processing_enabled
+    assert not runtime.stereo_left_worker.pipeline._processing_enabled
+    assert runtime.stereo_right_worker is not None
+    assert not runtime.stereo_right_worker.pipeline._processing_enabled
+
+    runtime.ui_dependencies.apply_vision_processing_scope(
+        ProcessingScope.MAIN_ONLY,
+        CameraRole.STEREO_LEFT,
+    )
+
+    assert not runtime.overview_worker.pipeline._processing_enabled
+    assert runtime.stereo_left_worker.pipeline._processing_enabled
+    assert not runtime.stereo_right_worker.pipeline._processing_enabled
+
+    runtime.ui_dependencies.apply_vision_processing_scope(
+        ProcessingScope.MAIN_AND_PREVIEW,
+        CameraRole.STEREO_LEFT,
+    )
+    assert runtime.overview_worker.pipeline._processing_enabled
+    assert runtime.stereo_left_worker.pipeline._processing_enabled
+    assert runtime.stereo_right_worker.pipeline._processing_enabled
+
+
+def test_processing_scope_never_overrides_camera_processing_disabled() -> None:
+    runtime, _sources, _endpoint = _injected_runtime(
+        stereo_right_enabled=True,
+        overview_processing_enabled=True,
+        stereo_left_processing_enabled=True,
+        stereo_right_processing_enabled=False,
+        processing_scope=ProcessingScope.MAIN_ONLY,
+        default_camera=CameraRole.STEREO_RIGHT,
+    )
+
+    assert not runtime.overview_worker.pipeline._processing_enabled
+    assert not runtime.stereo_left_worker.pipeline._processing_enabled
+    assert runtime.stereo_right_worker is not None
+    assert not runtime.stereo_right_worker.pipeline._processing_enabled
+
+    runtime.ui_dependencies.apply_vision_processing_scope(
+        ProcessingScope.MAIN_AND_PREVIEW,
+        CameraRole.STEREO_RIGHT,
+    )
+    assert runtime.overview_worker.pipeline._processing_enabled
+    assert runtime.stereo_left_worker.pipeline._processing_enabled
+    assert not runtime.stereo_right_worker.pipeline._processing_enabled
+
+
+
+def test_focus_feedback_runtime_observes_corrected_frames_when_detector_is_disabled() -> None:
+    runtime, _sources, _endpoint = _injected_runtime(
+        stereo_right_enabled=True,
+        stereo_left_processing_enabled=False,
+        stereo_right_processing_enabled=False,
+        processing_scope=ProcessingScope.MAIN_ONLY,
+    )
+    runtime.focus_feedback_runtime.set_mode(FocusFeedbackMode.LEFT)
+    pipeline = runtime.stereo_left_worker.pipeline
+    pipeline.start()
+    y, x = np.indices((HEIGHT, WIDTH))
+    gray = (((x // 2) + (y // 2)) % 2 * 255).astype(np.uint8)
+    frame = np.repeat(gray[:, :, None], 3, axis=2)
+
+    pipeline.submit_decoded_frame(frame, receive_timestamp_ns=123_000_000)
+    result = pipeline.process_latest()
+
+    assert result is not None
+    assert not pipeline._processing_enabled
+    sample = runtime.focus_feedback_runtime.state.latest_sample
+    assert sample is not None
+    assert sample.camera is CameraRole.STEREO_LEFT
+    assert sample.generation == pipeline.generation
+    assert sample.frame_id == result.frame.frame_id
+    assert sample.receive_timestamp_ns == result.frame.receive_timestamp_ns
+    assert sample.best_score == pytest.approx(sample.smoothed_score)
+    assert isinstance(runtime.focus_buzzer_transport, _FakeFocusBuzzerTransport)
+    assert runtime.focus_buzzer_transport.samples == [sample]
+
+    pipeline.submit_decoded_frame(frame, receive_timestamp_ns=173_000_000)
+    second = pipeline.process_latest()
+    assert second is not None
+    assert len(runtime.focus_buzzer_transport.samples) == 2
+
+
+def test_application_shutdown_closes_focus_buzzer_without_stop_packet() -> None:
+    runtime, _sources, _endpoint = _injected_runtime(stereo_right_enabled=True)
+    transport = runtime.focus_buzzer_transport
+    assert isinstance(transport, _FakeFocusBuzzerTransport)
+
+    runtime.start()
+    runtime.shutdown()
+
+    assert transport.closed
+    assert runtime.focus_feedback_runtime.state.mode is FocusFeedbackMode.OFF
+
+
+def test_focus_feedback_ui_dependencies_control_runtime() -> None:
+    runtime, _sources, _endpoint = _injected_runtime(stereo_right_enabled=True)
+    ui = runtime.ui_dependencies
+
+    assert ui.focus_feedback_state_provider is not None
+    assert ui.set_focus_feedback_mode is not None
+    assert ui.focus_feedback_state_provider().mode is FocusFeedbackMode.OFF
+
+    left = ui.set_focus_feedback_mode(FocusFeedbackMode.LEFT)
+    assert left.mode is FocusFeedbackMode.LEFT
+    assert left.active_camera is CameraRole.STEREO_LEFT
+    assert ui.focus_feedback_state_provider().mode is FocusFeedbackMode.LEFT
+
+    off = ui.set_focus_feedback_mode(FocusFeedbackMode.OFF)
+    assert off.mode is FocusFeedbackMode.OFF
+    assert off.active_camera is None
+
+
+def test_application_composition_applies_configured_opencv_thread_limit(monkeypatch) -> None:
+    applied: list[int] = []
+    monkeypatch.setattr(
+        "navmin.application.configure_opencv_threads",
+        lambda count: applied.append(count) or count,
+    )
+
+    _injected_runtime(opencv_threads=3)
+
+    assert applied == [3]
+
+
 def test_stereo_right_can_be_an_explicit_camera_motion_control_role() -> None:
     runtime, _sources, _endpoint = _injected_runtime(
         stereo_right_enabled=True,
@@ -716,9 +1015,14 @@ def test_right_tracking_hfov_dependencies_follow_right_camera_availability() -> 
     )
 
     enabled_ui = enabled_runtime.ui_dependencies
+    assert enabled_ui.tracking_stereo_left_nominal_hfov_deg is not None
     assert enabled_ui.tracking_stereo_left_hfov_deg is not None
+    assert enabled_ui.tracking_stereo_right_nominal_hfov_deg is not None
     assert enabled_ui.tracking_stereo_right_hfov_deg is not None
     assert enabled_ui.apply_tracking_stereo_right_hfov_deg is not None
+    assert (
+        disabled_runtime.ui_dependencies.tracking_stereo_right_nominal_hfov_deg is None
+    )
     assert disabled_runtime.ui_dependencies.tracking_stereo_right_hfov_deg is None
 
 
@@ -1488,3 +1792,43 @@ def test_shutdown_attempts_all_workers_before_raising_aggregate_error(
     monkeypatch.setattr(runtime.overview_worker, "stop", original_overview_stop)
     runtime.shutdown(timeout=1.0)
     runtime.shutdown(timeout=1.0)
+
+
+def test_backlash_controller_is_composed_only_with_real_stm32_and_enabled_imu(
+    tmp_path: Path,
+) -> None:
+    real = build_application_runtime(
+        config=_config(imu_enabled=True),
+        overview_calibration=_overview_calibration(),
+        stereo_calibration=_stereo_calibration(),
+        motion_calibration_path=tmp_path / "motion-real.json",
+        backlash_calibration_path=tmp_path / "backlash-real.json",
+    )
+    assert real.backlash_calibration_controller is not None
+    assert real.ui_dependencies.backlash_calibration_states is not None
+    assert real.ui_dependencies.start_backlash_calibration is not None
+    assert real.ui_dependencies.cancel_backlash_calibration is not None
+    assert real.ui_dependencies.backlash_calibration_runtime is real.backlash_calibration_runtime
+    assert real.turret_worker._imu_states is real.imu_runtime.state_updates
+    assert (
+        real.turret_worker._backlash_calibration
+        is real.backlash_calibration_runtime
+    )
+
+    simulated_config = replace(
+        _config(imu_enabled=True),
+        turret=replace(_config().turret, emulate_stm32=True),
+    )
+    simulated = build_application_runtime(
+        config=simulated_config,
+        overview_calibration=_overview_calibration(),
+        stereo_calibration=_stereo_calibration(),
+        motion_calibration_path=tmp_path / "motion-sim.json",
+        backlash_calibration_path=tmp_path / "backlash-sim.json",
+    )
+    assert simulated.backlash_calibration_controller is None
+    assert simulated.ui_dependencies.backlash_calibration_states is None
+    assert simulated.ui_dependencies.start_backlash_calibration is None
+    assert simulated.ui_dependencies.cancel_backlash_calibration is None
+    assert simulated.turret_worker._imu_states is None
+    assert simulated.turret_worker._backlash_calibration is None

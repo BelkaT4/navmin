@@ -111,6 +111,9 @@ class TurretPort(Protocol):
     @property
     def current_state(self) -> TurretState: ...
 
+    @property
+    def backlash_calibration_active(self) -> bool: ...
+
     def submit_move_relative(self, command: MoveRelativeCommand) -> None: ...
 
     def submit_tracking_control(self, sample: TrackingControlSample) -> None: ...
@@ -856,7 +859,8 @@ class Mediator:
             raise TypeError("command must be MoveRelativeCommand")
         state = self._turret_state
         if (
-            camera is not self._main_camera
+            getattr(self._turret, "backlash_calibration_active", False)
+            or camera is not self._main_camera
             or camera not in self._camera_motion_control_roles
             or not self._session_gate.accepts(camera, generation)
             or state.connection_state is not TurretConnectionState.READY

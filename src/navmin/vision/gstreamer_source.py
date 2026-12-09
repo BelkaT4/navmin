@@ -266,7 +266,9 @@ class _GStreamerDecodedFrameSource:
         self._backend_factory = backend_factory or _default_backend_factory
         self._supports_reconnect = supports_reconnect
         self._require_strict_transport_timestamp = require_strict_transport_timestamp
-        self._frame_timestamp_source = frame_timestamp_source
+        self._configured_frame_timestamp_source = frame_timestamp_source
+        self._active_frame_timestamp_source = frame_timestamp_source
+        self._fallback_receive_time_next_session = False
         self._last_transport_timestamp_ns: int | None = None
         self._error_sanitizer = error_sanitizer or (lambda error: error)
         self._latest: LatestValue[DecodedFrame] = LatestValue()
@@ -301,6 +303,13 @@ class _GStreamerDecodedFrameSource:
             self._next_session_id += 1
             self._failure = None
             self._last_transport_timestamp_ns = None
+            if self._fallback_receive_time_next_session:
+                self._active_frame_timestamp_source = FrameTimestampSource.RECEIVE_TIME
+                self._fallback_receive_time_next_session = False
+            else:
+                self._active_frame_timestamp_source = (
+                    self._configured_frame_timestamp_source
+                )
             self._last_read_revision = self._latest.snapshot().revision
             try:
                 backend = self._backend_factory(
@@ -333,7 +342,11 @@ class _GStreamerDecodedFrameSource:
         with self._state_lock:
             if self._active_session_id == session_id:
                 self._started = True
-        LOGGER.info("GStreamer camera source started %s", self._source_description)
+        LOGGER.info(
+            "GStreamer camera source started %s effective_timestamp_source=%s",
+            self._source_description,
+            self._active_frame_timestamp_source.value,
+        )
 
     def stop(self) -> None:
         with self._state_lock:
@@ -380,23 +393,46 @@ class _GStreamerDecodedFrameSource:
         with self._state_lock:
             if session_id != self._active_session_id or self._failure is not None:
                 return
-            if self._require_strict_transport_timestamp:
+            if (
+                self._require_strict_transport_timestamp
+                and self._active_frame_timestamp_source
+                is FrameTimestampSource.SENSOR_RTP_PTS
+            ):
                 timestamp_error = self._transport_timestamp_error_locked(
                     transport_timestamp_ns
                 )
                 if timestamp_error is not None:
-                    if self._failure is None:
-                        self._failure = timestamp_error
-                    return
+                    if self._last_transport_timestamp_ns is None:
+                        self._active_frame_timestamp_source = (
+                            FrameTimestampSource.RECEIVE_TIME
+                        )
+                        LOGGER.warning(
+                            "GStreamer timestamp fallback for current source session "
+                            "%s reason=%s",
+                            self._source_description,
+                            timestamp_error,
+                        )
+                    else:
+                        self._fallback_receive_time_next_session = True
+                        if self._failure is None:
+                            self._failure = timestamp_error
+                        LOGGER.warning(
+                            "GStreamer timestamp discontinuity; reconnecting into "
+                            "receive-time fallback %s reason=%s",
+                            self._source_description,
+                            timestamp_error,
+                        )
+                        return
             receive_timestamp_ns = self._timestamp_clock_ns()
             source_timestamp_ns = (
                 transport_timestamp_ns
-                if self._frame_timestamp_source is FrameTimestampSource.SENSOR_RTP_PTS
+                if self._active_frame_timestamp_source
+                is FrameTimestampSource.SENSOR_RTP_PTS
                 else receive_timestamp_ns
             )
             if source_timestamp_ns is None:
-                # Strict sensor mode rejects missing PTS above; keep this guard local
-                # so the normalized frame contract never publishes an absent timestamp.
+                # Sensor mode either publishes a valid PTS or switches the whole
+                # source session to receive-time before reaching this boundary.
                 return
             self._latest.publish(
                 DecodedFrame(
@@ -405,7 +441,7 @@ class _GStreamerDecodedFrameSource:
                     receive_timestamp_ns=receive_timestamp_ns,
                     transport_timestamp_ns=transport_timestamp_ns,
                     source_timestamp=FrameSourceTimestamp(
-                        source=self._frame_timestamp_source,
+                        source=self._active_frame_timestamp_source,
                         timestamp_ns=source_timestamp_ns,
                     ),
                 )
@@ -417,6 +453,11 @@ class _GStreamerDecodedFrameSource:
         if transport_timestamp_ns is None:
             return CameraTimestampDiscontinuityError(
                 "timestamp-capable RTP/JPEG source produced a frame without PTS"
+            )
+        if type(transport_timestamp_ns) is not int or transport_timestamp_ns < 0:
+            return CameraTimestampDiscontinuityError(
+                "timestamp-capable RTP/JPEG source produced an invalid PTS: "
+                f"{transport_timestamp_ns!r}"
             )
         previous = self._last_transport_timestamp_ns
         if previous is not None and transport_timestamp_ns <= previous:

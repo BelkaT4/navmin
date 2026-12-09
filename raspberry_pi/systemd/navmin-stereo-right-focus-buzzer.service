@@ -1,0 +1,16 @@
+[Unit]
+Description=NavMin Stereo Right Optical Focus Buzzer
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=pi2
+SupplementaryGroups=gpio
+WorkingDirectory=/opt/navmin
+ExecStart=/usr/bin/python3 /opt/navmin/stereo_optical_focus.py --peer 192.168.137.1 --port 8893 --gpio 18 --duty-percent 12 --pulse-ms 180
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

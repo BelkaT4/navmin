@@ -9,6 +9,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 
+from navmin.backlash_calibration import (
+    BacklashCalibrationRuntime,
+    recommended_max_test_angle_deg,
+)
+from navmin.backlash_runtime import (
+    BacklashCalibrationController,
+    BacklashCalibrationState,
+)
 from navmin.calibration import (
     OverviewCalibration,
     StereoCalibration,
@@ -20,6 +28,8 @@ from navmin.config.models import (
     AimingConfig,
     AppConfig,
     PidControllerConfig,
+    ProcessingScope,
+    RtpJpegSourceConfig,
     Stm32Config,
     TrackingControlConfig,
     TrackingVisualizationConfig,
@@ -29,7 +39,9 @@ from navmin.config.models import (
 )
 from navmin.contracts import (
     CameraRole,
+    CameraSessionStarted,
     ConfigUpdate,
+    FramePacket,
     TurretState,
 )
 from navmin.core import DistanceMeasurementMode, Mediator
@@ -64,12 +76,24 @@ from navmin.turret.worker import TransportFactory, TurretWorker
 from navmin.ui.bridge import CameraUiBinding
 from navmin.vision.camera_source import create_camera_source
 from navmin.vision.camera_worker import CameraWorker, SourceFactory, build_camera_worker
+from navmin.vision.focus_buzzer import (
+    FocusBuzzerFeedbackSink,
+    FocusBuzzerTransport,
+)
+from navmin.vision.focus_feedback import (
+    FocusFeedbackMode,
+    FocusFeedbackRuntime,
+    FocusFeedbackState,
+)
 from navmin.vision.gstreamer_source import (
     GStreamerRtpJpegSource,
     GStreamerRtspSource,
     initialize_gstreamer_runtime,
 )
+from navmin.vision.opencv_runtime import configure_opencv_threads
 from navmin.vision.pipeline import (
+    CorrectedFrameSink,
+    build_precorrected_working_frame_corrector,
     overview_corrector,
     stereo_left_corrector,
     stereo_right_corrector,
@@ -94,6 +118,61 @@ _STEREO_DISTANCE_COMPONENT = "Stereo Distance Worker"
 _STEREO_DIAGNOSTICS_COMPONENT = "Stereo Diagnostics Reporter"
 _TURRET_COMPONENT = "TurretWorker"
 _IMU_COMPONENT = "IMU Runtime"
+_BACKLASH_CALIBRATION_COMPONENT = "Backlash Calibration Controller"
+
+
+def _runtime_camera_corrector(
+    *,
+    camera: CameraRole,
+    camera_config,
+    source_factory: SourceFactory,
+    overview_calibration: OverviewCalibration | None = None,
+    stereo_calibration: StereoCalibration | None = None,
+):
+    """Select the working-frame boundary for one application camera.
+
+    The standard production RTP/JPEG source is the Raspberry contract: pixels are
+    already distortion-corrected (and stereo pixels are already rectified).  Test,
+    synthetic, playback, and other injected sources keep the established PC-side
+    OpenCV correction path.  RTSP also remains PC-corrected.
+    """
+    if (
+        source_factory is create_camera_source
+        and isinstance(camera_config.source, RtpJpegSourceConfig)
+    ):
+        return build_precorrected_working_frame_corrector(
+            camera,
+            overview_calibration=overview_calibration,
+            stereo_calibration=stereo_calibration,
+        )
+    if camera is CameraRole.OVERVIEW:
+        if overview_calibration is None:
+            raise ValueError("Overview calibration is required")
+        return overview_corrector(overview_calibration)
+    if camera is CameraRole.STEREO_LEFT:
+        if stereo_calibration is None:
+            raise ValueError("Stereo calibration is required")
+        return stereo_left_corrector(stereo_calibration)
+    if camera is CameraRole.STEREO_RIGHT:
+        if stereo_calibration is None:
+            raise ValueError("Stereo calibration is required")
+        return stereo_right_corrector(stereo_calibration)
+    raise ValueError(f"unsupported camera role: {camera.value}")
+
+
+class _CorrectedFrameSinkFanout:
+    """Forward corrected-frame boundaries to multiple cheap synchronous sinks."""
+
+    def __init__(self, *sinks: CorrectedFrameSink | None) -> None:
+        self._sinks = tuple(sink for sink in sinks if sink is not None)
+
+    def on_camera_session_started(self, session: CameraSessionStarted) -> None:
+        for sink in self._sinks:
+            sink.on_camera_session_started(session)
+
+    def on_corrected_frame(self, frame: FramePacket) -> None:
+        for sink in self._sinks:
+            sink.on_corrected_frame(frame)
 
 
 @dataclass(frozen=True)
@@ -106,6 +185,9 @@ class ApplicationFactories:
     turret_transport_factory: TransportFactory | None = None
     imu_runtime_factory: Callable[..., ImuRuntime] = ImuRuntime
     recording_runtime_factory: Callable[[Path], RecordingRuntime] = RecordingRuntime
+    focus_buzzer_transport_factory: Callable[[], FocusBuzzerTransport] = (
+        FocusBuzzerTransport
+    )
 
 
 @dataclass(frozen=True)
@@ -129,8 +211,16 @@ class UiRuntimeDependencies:
     tracking_visualization_config: TrackingVisualizationConfig
     ui_config: UiConfig
     apply_vt11_ui_config: Callable[[Vt11UiConfig], None]
+    vision_processing_scope: ProcessingScope
+    apply_vision_processing_scope: Callable[[ProcessingScope, CameraRole], None]
+    focus_feedback_state_provider: Callable[[], FocusFeedbackState] | None = None
+    set_focus_feedback_mode: (
+        Callable[[FocusFeedbackMode], FocusFeedbackState] | None
+    ) = None
+    tracking_stereo_left_nominal_hfov_deg: float | None = None
     tracking_stereo_left_hfov_deg: float | None = None
     apply_tracking_stereo_left_hfov_deg: Callable[[float], None] | None = None
+    tracking_stereo_right_nominal_hfov_deg: float | None = None
     tracking_stereo_right_hfov_deg: float | None = None
     apply_tracking_stereo_right_hfov_deg: Callable[[float], None] | None = None
     vision_processor_selections: Mapping[CameraRole, VisionProcessorSelection] | None = None
@@ -147,6 +237,11 @@ class UiRuntimeDependencies:
     ) = None
     start_video_latency_calibration: Callable[[], bool] | None = None
     cancel_video_latency_calibration: Callable[[], None] | None = None
+    backlash_calibration_runtime: BacklashCalibrationRuntime | None = None
+    backlash_calibration_states: LatestValue[BacklashCalibrationState] | None = None
+    start_backlash_calibration: Callable[[float], bool] | None = None
+    cancel_backlash_calibration: Callable[[str], None] | None = None
+    backlash_max_test_angle_deg: float | None = None
 
 
 @dataclass(frozen=True)
@@ -182,7 +277,11 @@ class ApplicationRuntime:
         stereo_target_joiner: StereoTargetJoiner | None,
         stereo_distance_worker: StereoDistanceWorker | None,
         stereo_diagnostics_reporter: StereoDiagnosticsReporter | None,
+        focus_feedback_runtime: FocusFeedbackRuntime,
+        focus_buzzer_transport: FocusBuzzerTransport,
         imu_runtime: ImuRuntime | None,
+        backlash_calibration_runtime: BacklashCalibrationRuntime,
+        backlash_calibration_controller: BacklashCalibrationController | None,
         turret_worker: TurretWorker,
         mediator: Mediator,
         camera_stale_timeout_ms: int,
@@ -193,6 +292,8 @@ class ApplicationRuntime:
         motion_calibration_runtime: MotionCalibrationRuntime,
         recording_runtime: RecordingRuntime | None = None,
         vision_processor_selections: Mapping[CameraRole, VisionProcessorSelection] | None = None,
+        vision_processing_enabled: Mapping[CameraRole, bool] | None = None,
+        vision_processing_scope: ProcessingScope = ProcessingScope.MAIN_AND_PREVIEW,
     ) -> None:
         if not isinstance(turret_config, TurretConfig):
             raise TypeError("turret_config must be TurretConfig")
@@ -206,6 +307,8 @@ class ApplicationRuntime:
             raise TypeError("ui_config must be UiConfig")
         if recording_runtime is not None and not isinstance(recording_runtime, RecordingRuntime):
             raise TypeError("recording_runtime must be RecordingRuntime")
+        if not isinstance(vision_processing_scope, ProcessingScope):
+            raise TypeError("vision_processing_scope must be ProcessingScope")
         self.overview_worker = overview_worker
         self.stereo_left_worker = stereo_left_worker
         self.stereo_right_worker = stereo_right_worker
@@ -214,7 +317,15 @@ class ApplicationRuntime:
         self.stereo_target_joiner = stereo_target_joiner
         self.stereo_distance_worker = stereo_distance_worker
         self.stereo_diagnostics_reporter = stereo_diagnostics_reporter
+        if not isinstance(focus_feedback_runtime, FocusFeedbackRuntime):
+            raise TypeError("focus_feedback_runtime must be FocusFeedbackRuntime")
+        self.focus_feedback_runtime = focus_feedback_runtime
+        if not isinstance(focus_buzzer_transport, FocusBuzzerTransport):
+            raise TypeError("focus_buzzer_transport must be FocusBuzzerTransport")
+        self.focus_buzzer_transport = focus_buzzer_transport
         self.imu_runtime = imu_runtime
+        self.backlash_calibration_runtime = backlash_calibration_runtime
+        self.backlash_calibration_controller = backlash_calibration_controller
         self.turret_worker = turret_worker
         self.mediator = mediator
         self.recording_runtime = recording_runtime or RecordingRuntime(Path("recordings"))
@@ -245,6 +356,21 @@ class ApplicationRuntime:
         if stereo_right_worker is not None:
             camera_workers[CameraRole.STEREO_RIGHT] = stereo_right_worker
         self._camera_workers = MappingProxyType(camera_workers)
+        base_processing = (
+            {camera: True for camera in camera_workers}
+            if vision_processing_enabled is None
+            else dict(vision_processing_enabled)
+        )
+        if set(base_processing) != set(camera_workers):
+            raise ValueError(
+                "vision_processing_enabled must match available camera workers"
+            )
+        self._base_vision_processing_enabled = MappingProxyType(base_processing)
+        self._vision_processing_scope = vision_processing_scope
+        self.apply_vision_processing_scope(
+            vision_processing_scope,
+            mediator.main_camera,
+        )
         camera_bindings = {
             CameraRole.OVERVIEW: self._binding(overview_worker),
             CameraRole.STEREO_LEFT: self._binding(stereo_left_worker),
@@ -282,11 +408,17 @@ class ApplicationRuntime:
             apply_motion_limits_tuning=self.apply_motion_limits_tuning,
             tracking_control_config=tracking_control_config,
             apply_tracking_control_tuning=self.apply_tracking_control_tuning,
+            tracking_stereo_left_nominal_hfov_deg=(
+                mediator.tracking_stereo_left_nominal_hfov_deg
+            ),
             tracking_stereo_left_hfov_deg=(
                 mediator.tracking_stereo_left_hfov_deg
             ),
             apply_tracking_stereo_left_hfov_deg=(
                 mediator.set_tracking_stereo_left_hfov_deg
+            ),
+            tracking_stereo_right_nominal_hfov_deg=(
+                mediator.tracking_stereo_right_nominal_hfov_deg
             ),
             tracking_stereo_right_hfov_deg=(
                 mediator.tracking_stereo_right_hfov_deg
@@ -297,6 +429,10 @@ class ApplicationRuntime:
             tracking_visualization_config=tracking_visualization_config,
             ui_config=ui_config,
             apply_vt11_ui_config=self.apply_vt11_ui_config,
+            vision_processing_scope=vision_processing_scope,
+            apply_vision_processing_scope=self.apply_vision_processing_scope,
+            focus_feedback_state_provider=self.focus_feedback_state,
+            set_focus_feedback_mode=self.set_focus_feedback_mode,
             vision_processor_selections=self._vision_processor_selections,
             apply_vision_processor_selection=self.apply_vision_processor_selection,
             recording_runtime=self.recording_runtime,
@@ -318,6 +454,25 @@ class ApplicationRuntime:
                 self.cancel_video_latency_calibration
                 if calibration_available
                 else None
+            ),
+            backlash_calibration_runtime=self.backlash_calibration_runtime,
+            backlash_calibration_states=(
+                None
+                if self.backlash_calibration_controller is None
+                else self.backlash_calibration_controller.state_updates
+            ),
+            start_backlash_calibration=(
+                None
+                if self.backlash_calibration_controller is None
+                else self.backlash_calibration_controller.begin
+            ),
+            cancel_backlash_calibration=(
+                None
+                if self.backlash_calibration_controller is None
+                else self.backlash_calibration_controller.cancel
+            ),
+            backlash_max_test_angle_deg=recommended_max_test_angle_deg(
+                turret_config.axes
             ),
         )
         self._active_components: set[str] = set()
@@ -343,6 +498,16 @@ class ApplicationRuntime:
     @property
     def ui_dependencies(self) -> UiRuntimeDependencies:
         return self._ui_dependencies
+
+    def focus_feedback_state(self) -> FocusFeedbackState:
+        """Return the current optical-focus feedback state for UI presentation."""
+        return self.focus_feedback_runtime.state
+
+    def set_focus_feedback_mode(
+        self, mode: FocusFeedbackMode
+    ) -> FocusFeedbackState:
+        """Apply one mutually-exclusive manual focus feedback mode."""
+        return self.focus_feedback_runtime.set_mode(mode)
 
     def start_recording(
         self,
@@ -480,6 +645,33 @@ class ApplicationRuntime:
             new_value=selection,
             apply_result="queued",
             reason=None,
+        )
+
+    def apply_vision_processing_scope(
+        self,
+        scope: ProcessingScope,
+        main_camera: CameraRole,
+    ) -> None:
+        """Apply the existing Vision processing scope without restarting streams."""
+        if not isinstance(scope, ProcessingScope):
+            raise TypeError("scope must be ProcessingScope")
+        if not isinstance(main_camera, CameraRole):
+            raise TypeError("main_camera must be CameraRole")
+        if main_camera not in self._camera_workers:
+            raise ValueError("main_camera must be an available camera worker")
+        self._vision_processing_scope = scope
+        for camera, worker in self._camera_workers.items():
+            worker.pipeline.set_processing_enabled(
+                self._base_vision_processing_enabled[camera]
+                and (
+                    scope is ProcessingScope.MAIN_AND_PREVIEW
+                    or camera is main_camera
+                )
+            )
+        LOGGER.info(
+            "Vision processing scope applied scope=%s main_camera=%s",
+            scope.value,
+            main_camera.value,
         )
 
     def apply_vt11_ui_config(self, config: Vt11UiConfig) -> None:
@@ -781,6 +973,9 @@ class ApplicationRuntime:
             if self.imu_runtime is not None:
                 self.imu_runtime.start()
                 self._active_components.add(_IMU_COMPONENT)
+            if self.backlash_calibration_controller is not None:
+                self.backlash_calibration_controller.start()
+                self._active_components.add(_BACKLASH_CALIBRATION_COMPONENT)
             self.overview_worker.start()
             self._active_components.add(_OVERVIEW_COMPONENT)
             self.stereo_left_worker.start()
@@ -795,6 +990,8 @@ class ApplicationRuntime:
                 self.stereo_diagnostics_reporter.start()
                 self._active_components.add(_STEREO_DIAGNOSTICS_COMPONENT)
         except (OSError, RuntimeError) as startup_error:
+            self.focus_feedback_runtime.set_mode(FocusFeedbackMode.OFF)
+            self.focus_buzzer_transport.close()
             failures = self._stop_active(_DEFAULT_SHUTDOWN_TIMEOUT_SECONDS)
             if failures:
                 startup_error.add_note(
@@ -823,12 +1020,20 @@ class ApplicationRuntime:
         if not self._start_attempted:
             self._start_attempted = True
 
+        if (
+            self.backlash_calibration_controller is not None
+            and self.backlash_calibration_controller.active
+        ):
+            self.backlash_calibration_controller.cancel("остановка приложения")
+
         try:
             self.video_latency_calibration_runtime.shutdown(timeout)
         except RuntimeError as error:
             LOGGER.error("Video latency calibration cleanup failed: %s", error)
 
         self.restore_motion_calibration_profile()
+        self.focus_feedback_runtime.set_mode(FocusFeedbackMode.OFF)
+        self.focus_buzzer_transport.close()
 
         failures: list[ApplicationShutdownFailure] = []
         if self.recording_runtime.state is not RecordingState.IDLE:
@@ -862,6 +1067,10 @@ class ApplicationRuntime:
     ) -> tuple[ApplicationShutdownFailure, ...]:
         failures: list[ApplicationShutdownFailure] = []
         ordered = (
+            (
+                _BACKLASH_CALIBRATION_COMPONENT,
+                self.backlash_calibration_controller,
+            ),
             (_STEREO_DIAGNOSTICS_COMPONENT, self.stereo_diagnostics_reporter),
             (_STEREO_RIGHT_COMPONENT, self.stereo_right_worker),
             (_STEREO_LEFT_COMPONENT, self.stereo_left_worker),
@@ -924,11 +1133,13 @@ def build_application_runtime(
     imu_calibration: ImuCalibration | None = None,
     factories: ApplicationFactories | None = None,
     motion_calibration_path: Path = Path("config/calibration/motion.json"),
+    backlash_calibration_path: Path = Path("config/calibration/backlash.json"),
     camera_motion_control_roles: frozenset[CameraRole] | None = None,
 ) -> ApplicationRuntime:
     """Compose the production NavMin runtime from already-loaded typed inputs."""
     if not isinstance(config, AppConfig):
         raise TypeError("config must be AppConfig")
+    configure_opencv_threads(config.vision.opencv_threads)
     selected_factories = factories or ApplicationFactories()
 
     imu_runtime = None
@@ -945,7 +1156,13 @@ def build_application_runtime(
     stereo_timestamp_pairer = None
     stereo_target_joiner = None
     stereo_distance_worker = None
-    stereo_frame_sink = None
+    focus_feedback_runtime = FocusFeedbackRuntime()
+    focus_buzzer_transport = selected_factories.focus_buzzer_transport_factory()
+    focus_feedback_sink = FocusBuzzerFeedbackSink(
+        focus_feedback_runtime,
+        focus_buzzer_transport,
+    )
+    stereo_pairing_sink = None
     if (
         config.vision.cameras.stereo_left.enabled
         and config.vision.cameras.stereo_right.enabled
@@ -965,16 +1182,25 @@ def build_application_runtime(
         stereo_target_joiner = StereoTargetJoiner(
             stereo_distance_worker.submit_observation
         )
-        stereo_frame_sink = StereoPairingTargetJoinSink(
+        stereo_pairing_sink = StereoPairingTargetJoinSink(
             stereo_pairer,
             stereo_target_joiner,
             timestamp_pairer=stereo_timestamp_pairer,
         )
+    stereo_frame_sink = _CorrectedFrameSinkFanout(
+        stereo_pairing_sink,
+        focus_feedback_sink,
+    )
 
     overview_worker = build_camera_worker(
         camera=CameraRole.OVERVIEW,
         config=config.vision.cameras.overview,
-        corrector=overview_corrector(overview_calibration),
+        corrector=_runtime_camera_corrector(
+            camera=CameraRole.OVERVIEW,
+            camera_config=config.vision.cameras.overview,
+            source_factory=selected_factories.overview_source_factory,
+            overview_calibration=overview_calibration,
+        ),
         source_factory=selected_factories.overview_source_factory,
         runtime_settings=VisionRuntimeSettings(
             low_light_blur_mode=config.ui.vt11.low_light_blur_mode
@@ -984,7 +1210,12 @@ def build_application_runtime(
     stereo_left_worker = build_camera_worker(
         camera=CameraRole.STEREO_LEFT,
         config=config.vision.cameras.stereo_left,
-        corrector=stereo_left_corrector(stereo_calibration),
+        corrector=_runtime_camera_corrector(
+            camera=CameraRole.STEREO_LEFT,
+            camera_config=config.vision.cameras.stereo_left,
+            source_factory=selected_factories.stereo_left_source_factory,
+            stereo_calibration=stereo_calibration,
+        ),
         source_factory=selected_factories.stereo_left_source_factory,
         corrected_frame_sink=stereo_frame_sink,
         runtime_settings=VisionRuntimeSettings(
@@ -997,7 +1228,12 @@ def build_application_runtime(
         stereo_right_worker = build_camera_worker(
             camera=CameraRole.STEREO_RIGHT,
             config=config.vision.cameras.stereo_right,
-            corrector=stereo_right_corrector(stereo_calibration),
+            corrector=_runtime_camera_corrector(
+                camera=CameraRole.STEREO_RIGHT,
+                camera_config=config.vision.cameras.stereo_right,
+                source_factory=selected_factories.stereo_right_source_factory,
+                stereo_calibration=stereo_calibration,
+            ),
             source_factory=selected_factories.stereo_right_source_factory,
             corrected_frame_sink=stereo_frame_sink,
             runtime_settings=VisionRuntimeSettings(
@@ -1005,10 +1241,23 @@ def build_application_runtime(
             ),
             experimental_rev6=config.ui.vt11.experimental_rev6,
         )
+    backlash_calibration_runtime = BacklashCalibrationRuntime.load(
+        path=backlash_calibration_path,
+        axes=config.turret.axes,
+    )
+    tracking_backlash_enabled = (
+        imu_runtime is not None and not config.turret.emulate_stm32
+    )
     turret_worker = TurretWorker(
         config.turret,
         config.tracking_control,
         transport_factory=selected_factories.turret_transport_factory,
+        imu_states=(
+            imu_runtime.state_updates if tracking_backlash_enabled else None
+        ),
+        backlash_calibration=(
+            backlash_calibration_runtime if tracking_backlash_enabled else None
+        ),
     )
     motion_calibration_runtime = MotionCalibrationRuntime.load(
         path=motion_calibration_path,
@@ -1019,6 +1268,15 @@ def build_application_runtime(
             CameraRole.STEREO_RIGHT: calibration_identity(stereo_calibration),
         },
     )
+    backlash_calibration_controller = None
+    if imu_runtime is not None and not config.turret.emulate_stm32:
+        backlash_calibration_controller = BacklashCalibrationController(
+            runtime=backlash_calibration_runtime,
+            axes=config.turret.axes,
+            imu_states=imu_runtime.state_updates,
+            imu_controls=imu_runtime,
+            turret=turret_worker,
+        )
     target_controls = {
         CameraRole.OVERVIEW: overview_worker.pipeline.target_control,
         CameraRole.STEREO_LEFT: stereo_left_worker.pipeline.target_control,
@@ -1060,7 +1318,7 @@ def build_application_runtime(
         ),
         camera_motion_control_roles=camera_motion_control_roles,
     )
-    if stereo_frame_sink is not None:
+    if stereo_pairing_sink is not None:
         def active_pairing_kind() -> StereoPairingKind | None:
             mode = mediator.distance_mode
             if mode is DistanceMeasurementMode.STEREO_EXACT:
@@ -1069,7 +1327,7 @@ def build_application_runtime(
                 return StereoPairingKind.TIMESTAMP
             return None
 
-        stereo_frame_sink.set_active_pairing_kind_provider(active_pairing_kind)
+        stereo_pairing_sink.set_active_pairing_kind_provider(active_pairing_kind)
     stereo_diagnostics_reporter = None
     if (
         stereo_right_worker is not None
@@ -1118,7 +1376,11 @@ def build_application_runtime(
         stereo_target_joiner=stereo_target_joiner,
         stereo_distance_worker=stereo_distance_worker,
         stereo_diagnostics_reporter=stereo_diagnostics_reporter,
+        focus_feedback_runtime=focus_feedback_runtime,
+        focus_buzzer_transport=focus_buzzer_transport,
         imu_runtime=imu_runtime,
+        backlash_calibration_runtime=backlash_calibration_runtime,
+        backlash_calibration_controller=backlash_calibration_controller,
         turret_worker=turret_worker,
         mediator=mediator,
         camera_stale_timeout_ms=config.vision.camera_stale_timeout_ms,
@@ -1129,6 +1391,8 @@ def build_application_runtime(
         motion_calibration_runtime=motion_calibration_runtime,
         recording_runtime=recording_runtime,
         vision_processor_selections=vision_processor_selections,
+        vision_processing_enabled=vision_processing_enabled,
+        vision_processing_scope=config.vision.processing_scope,
     )
 
 

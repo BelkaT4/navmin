@@ -2,6 +2,18 @@
 
 from .camera_source import create_camera_source
 from .camera_worker import CameraWorker, build_camera_worker
+from .focus_buzzer import (
+    FocusBuzzerFeedbackSink,
+    FocusBuzzerTransport,
+    FocusBuzzerTransportConfig,
+)
+from .focus_feedback import (
+    FocusFeedbackConfig,
+    FocusFeedbackMode,
+    FocusFeedbackRuntime,
+    FocusFeedbackSample,
+    FocusFeedbackState,
+)
 from .gstreamer_source import (
     CameraSourceError,
     GStreamerRtpJpegSource,
@@ -53,6 +65,14 @@ __all__ = [
     "CorrectedFrameSink",
     "DecodedFrame",
     "DecodedFrameSource",
+    "FocusBuzzerFeedbackSink",
+    "FocusBuzzerTransport",
+    "FocusBuzzerTransportConfig",
+    "FocusFeedbackConfig",
+    "FocusFeedbackMode",
+    "FocusFeedbackRuntime",
+    "FocusFeedbackSample",
+    "FocusFeedbackState",
     "GStreamerRtpJpegSource",
     "GStreamerRtspSource",
     "GStreamerUnavailableError",

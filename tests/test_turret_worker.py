@@ -8,6 +8,8 @@ from time import monotonic
 
 import pytest
 
+from navmin.backlash_calibration import AxisBacklashDelay, BacklashCalibrationRuntime
+from navmin.concurrency import LatestValue
 from navmin.config import load_config
 from navmin.config.models import (
     AxesConfig,
@@ -29,6 +31,7 @@ from navmin.contracts import (
     TurretConnectionState,
     TurretControlMode,
 )
+from navmin.imu import GyroBiasState, ImuAxisMotionState, ImuRuntimeState
 from navmin.turret.protocol import (
     CommandCode,
     ResultCode,
@@ -73,6 +76,49 @@ def _tracking_sample(error_x_deg: float, timestamp_ns: int) -> TrackingControlSa
         rate_valid_x=False,
         rate_valid_y=False,
         observation_timestamp_ns=timestamp_ns,
+    )
+
+
+def _imu_state(
+    *,
+    fresh: bool = True,
+    ready: bool = True,
+    motion_x: ImuAxisMotionState | None = None,
+    motion_y: ImuAxisMotionState | None = None,
+) -> ImuRuntimeState:
+    return ImuRuntimeState(
+        running=True,
+        fresh=fresh,
+        stale=not fresh,
+        source=None,
+        sender_timestamp_s=1.0,
+        receive_timestamp_s=1.0,
+        accel_g=(0.0, 0.0, 1.0),
+        gyro_raw_dps=(0.0, 0.0, 0.0),
+        gyro_corrected_dps=(0.0, 0.0, 0.0) if ready else None,
+        mag_raw=None,
+        mag_corrected=None,
+        gyro_bias_state=(
+            GyroBiasState.READY if ready else GyroBiasState.ACQUIRING
+        ),
+        gyro_bias_dps=(0.0, 0.0, 0.0),
+        gyro_bias_sample_count=0,
+        accel_calibrated=False,
+        mag_calibrated=False,
+        orientation_quaternion=(1.0, 0.0, 0.0, 0.0),
+        relative_quaternion=(1.0, 0.0, 0.0, 0.0),
+        euler_degrees=(0.0, 0.0, 0.0),
+        orientation_valid=ready and fresh,
+        heading_valid=False,
+        mounting_axes=(1, 2, 3),
+        relative_zero=(1.0, 0.0, 0.0, 0.0),
+        invalid_packets=0,
+        duplicate_packets=0,
+        out_of_order_packets=0,
+        foreign_packets=0,
+        last_error=None,
+        motion_x=motion_x or ImuAxisMotionState(),
+        motion_y=motion_y or ImuAxisMotionState(),
     )
 
 
@@ -1802,3 +1848,415 @@ def test_operator_input_stale_timeout_stops_manual_velocity_and_requires_rearm(
         )
     finally:
         _shutdown(worker)
+
+
+def test_backlash_calibration_owns_relative_motion_and_restores_ingress() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+        history_start = len(endpoint.executed_request_history)
+
+        assert worker.begin_backlash_calibration()
+        _wait_until(lambda: worker.backlash_calibration_active)
+
+        worker.submit_move_relative(MoveRelativeCommand(9.0, 0.0))
+        assert worker.submit_backlash_calibration_move(MoveRelativeCommand(2.0, 0.0))
+        _wait_until(
+            lambda: any(
+                request.command is CommandCode.MOVE_RELATIVE
+                for request in endpoint.executed_request_history[history_start:]
+            )
+        )
+        moves = [
+            request
+            for request in endpoint.executed_request_history[history_start:]
+            if request.command is CommandCode.MOVE_RELATIVE
+        ]
+        assert len(moves) == 1
+
+        assert worker.end_backlash_calibration()
+        _wait_until(lambda: not worker.backlash_calibration_active)
+        worker.submit_move_relative(MoveRelativeCommand(1.0, 0.0))
+        _wait_until(
+            lambda: len(
+                [
+                    request
+                    for request in endpoint.executed_request_history[history_start:]
+                    if request.command is CommandCode.MOVE_RELATIVE
+                ]
+            )
+            == 2
+        )
+    finally:
+        _shutdown(worker)
+
+
+def test_manual_motion_aborts_backlash_calibration_without_replaying_input() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+        assert worker.begin_backlash_calibration()
+        _wait_until(lambda: worker.backlash_calibration_active)
+        history_start = len(endpoint.executed_request_history)
+
+        worker.submit_operator_motion(
+            OperatorMotionSample(True, OperatorControlMode.TRIM, 5.0, 0.0, 123)
+        )
+        _wait_until(lambda: not worker.backlash_calibration_active)
+
+        velocity_payloads = [
+            request.payload
+            for request in endpoint.executed_request_history[history_start:]
+            if request.command is CommandCode.SET_VELOCITY
+            and isinstance(request.payload, SetVelocityPayload)
+        ]
+        assert all(payload.velocity_x_steps_s == 0 for payload in velocity_payloads)
+    finally:
+        _shutdown(worker)
+
+
+def test_motor_off_aborts_backlash_calibration_before_power_off() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+        assert worker.begin_backlash_calibration()
+        _wait_until(lambda: worker.backlash_calibration_active)
+
+        assert worker.motor_off()
+        _wait_until(lambda: not worker.backlash_calibration_active)
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.OFF)
+    finally:
+        _shutdown(worker)
+
+
+def test_mode_change_aborts_backlash_calibration_before_switching_mode() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+        assert worker.begin_backlash_calibration()
+        _wait_until(lambda: worker.backlash_calibration_active)
+
+        assert worker.set_control_mode(TurretControlMode.TRACKING)
+        _wait_until(lambda: not worker.backlash_calibration_active)
+        _wait_until(
+            lambda: worker.current_state.control_mode is TurretControlMode.TRACKING
+        )
+    finally:
+        _shutdown(worker)
+
+
+def test_emergency_aborts_backlash_calibration() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+        assert worker.begin_backlash_calibration()
+        _wait_until(lambda: worker.backlash_calibration_active)
+
+        worker.request_emergency()
+        _wait_until(lambda: not worker.backlash_calibration_active)
+        assert any(
+            request.command is CommandCode.EMERGENCY_STOP
+            for request in endpoint.executed_request_history
+        )
+    finally:
+        _shutdown(worker)
+
+
+def test_stop_motion_aborts_backlash_calibration() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+        assert worker.begin_backlash_calibration()
+        _wait_until(lambda: worker.backlash_calibration_active)
+
+        assert worker.stop_motion()
+        _wait_until(lambda: not worker.backlash_calibration_active)
+        assert worker.current_state.motor_state is MotorState.ON
+        assert worker.current_state.control_mode is TurretControlMode.RELATIVE
+    finally:
+        _shutdown(worker)
+
+
+def test_worker_shutdown_revokes_backlash_calibration_ownership() -> None:
+    worker = TurretWorker(_config())
+    worker.start()
+    _wait_state(worker, TurretConnectionState.READY)
+    assert worker.motor_on()
+    _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+    assert worker.begin_backlash_calibration()
+    _wait_until(lambda: worker.backlash_calibration_active)
+
+    worker.shutdown()
+
+    assert not worker.backlash_calibration_active
+    assert worker.current_state.connection_state is TurretConnectionState.DISCONNECTED
+
+
+def test_tracking_backlash_inputs_require_profile_and_fresh_ready_imu(
+    tmp_path: Path,
+) -> None:
+    config = _config(emulate_stm32=False)
+    imu_states: LatestValue[ImuRuntimeState] = LatestValue()
+    backlash = BacklashCalibrationRuntime.load(
+        path=tmp_path / "backlash.json",
+        axes=config.axes,
+    )
+    worker = TurretWorker(
+        config,
+        imu_states=imu_states,
+        backlash_calibration=backlash,
+    )
+
+    assert worker._tracking_backlash_inputs() == (None, None)
+
+    imu_states.publish(
+        _imu_state(
+            motion_x=ImuAxisMotionState(
+                moving=True,
+                direction=-1,
+                started_timestamp_s=0.8,
+                redirected_timestamp_s=0.9,
+            ),
+            motion_y=ImuAxisMotionState(
+                moving=True,
+                direction=1,
+                started_timestamp_s=0.7,
+                redirected_timestamp_s=0.85,
+            ),
+        )
+    )
+    assert worker._tracking_backlash_inputs() == (None, None)
+
+    backlash.save(
+        AxisBacklashDelay(0.31, 0.41),
+        AxisBacklashDelay(0.51, 0.61),
+    )
+    x_input, y_input = worker._tracking_backlash_inputs()
+    assert x_input is not None
+    assert y_input is not None
+    assert x_input.positive_to_negative_delay_s == pytest.approx(0.31)
+    assert x_input.negative_to_positive_delay_s == pytest.approx(0.41)
+    assert x_input.motion_direction == -1
+    assert x_input.motion_redirected_timestamp_s == pytest.approx(0.9)
+    assert y_input.positive_to_negative_delay_s == pytest.approx(0.51)
+    assert y_input.negative_to_positive_delay_s == pytest.approx(0.61)
+    assert y_input.motion_direction == 1
+    assert y_input.motion_redirected_timestamp_s == pytest.approx(0.85)
+
+    imu_states.publish(_imu_state(fresh=False))
+    assert worker._tracking_backlash_inputs() == (None, None)
+
+    imu_states.publish(_imu_state(ready=False))
+    assert worker._tracking_backlash_inputs() == (None, None)
+
+
+def test_tracking_backlash_inputs_are_disabled_for_stm32_sim(
+    tmp_path: Path,
+) -> None:
+    config = _config(emulate_stm32=True)
+    imu_states: LatestValue[ImuRuntimeState] = LatestValue()
+    imu_states.publish(_imu_state())
+    backlash = BacklashCalibrationRuntime.load(
+        path=tmp_path / "backlash.json",
+        axes=config.axes,
+    )
+    backlash.save(
+        AxisBacklashDelay(0.2, 0.3),
+        AxisBacklashDelay(0.4, 0.5),
+    )
+    worker = TurretWorker(
+        config,
+        imu_states=imu_states,
+        backlash_calibration=backlash,
+    )
+
+    assert worker._tracking_backlash_inputs() == (None, None)
+
+
+def test_tracking_backlash_inputs_ignore_mechanics_mismatch(tmp_path: Path) -> None:
+    original = _config(emulate_stm32=False)
+    path = tmp_path / "backlash.json"
+    saved = BacklashCalibrationRuntime.load(path=path, axes=original.axes)
+    saved.save(
+        AxisBacklashDelay(0.2, 0.3),
+        AxisBacklashDelay(0.4, 0.5),
+    )
+    changed_axis = replace(original.axes.x, microstep_divider=8)
+    changed = replace(original, axes=replace(original.axes, x=changed_axis))
+    loaded = BacklashCalibrationRuntime.load(path=path, axes=changed.axes)
+    assert loaded.profile is None
+
+    imu_states: LatestValue[ImuRuntimeState] = LatestValue()
+    imu_states.publish(_imu_state())
+    worker = TurretWorker(
+        changed,
+        imu_states=imu_states,
+        backlash_calibration=loaded,
+    )
+
+    assert worker._tracking_backlash_inputs() == (None, None)
+
+
+def test_worker_tracking_uses_live_axis_specific_backlash_feedback(
+    tmp_path: Path,
+) -> None:
+    config = _config(emulate_stm32=False)
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    imu_states: LatestValue[ImuRuntimeState] = LatestValue()
+    backlash = BacklashCalibrationRuntime.load(
+        path=tmp_path / "backlash.json",
+        axes=config.axes,
+    )
+    backlash.save(
+        AxisBacklashDelay(1.0, 1.0),
+        AxisBacklashDelay(1.0, 1.0),
+    )
+    imu_states.publish(
+        _imu_state(
+            motion_x=ImuAxisMotionState(
+                moving=True, direction=1, redirected_timestamp_s=1.0
+            )
+        )
+    )
+    worker = TurretWorker(
+        config,
+        transport_factory=factory,
+        imu_states=imu_states,
+        backlash_calibration=backlash,
+    )
+    assert worker._recover_once()
+    try:
+        assert worker.motor_on()
+        for _ in range(10):
+            worker._process_ready_once()
+            if worker.current_state.motor_state is MotorState.ON:
+                break
+        assert worker.current_state.motor_state is MotorState.ON
+
+        assert worker.set_control_mode(TurretControlMode.TRACKING)
+        for _ in range(10):
+            worker._process_ready_once()
+            if worker.current_state.control_mode is TurretControlMode.TRACKING:
+                break
+        assert worker.current_state.control_mode is TurretControlMode.TRACKING
+
+        worker.submit_tracking_control(_tracking_sample(2.0, 1))
+        assert worker._process_motion_inputs()
+
+        worker.submit_tracking_control(_tracking_sample(-2.0, 2))
+        assert worker._process_motion_inputs()
+        controller = worker._controller
+        assert controller is not None
+        assert controller.pid_x.last_step is not None
+        assert not controller.pid_x.last_step.integrator_updated
+
+        imu_states.publish(
+            _imu_state(
+                motion_x=ImuAxisMotionState(
+                    moving=True, direction=-1, redirected_timestamp_s=2.0
+                ),
+                motion_y=ImuAxisMotionState(
+                    moving=True, direction=1, redirected_timestamp_s=5.0
+                ),
+            )
+        )
+        worker.submit_tracking_control(_tracking_sample(-2.0, 3))
+        assert worker._process_motion_inputs()
+        assert controller.pid_x.last_step is not None
+        assert controller.pid_x.last_step.integrator_updated
+    finally:
+        worker._close_transport()
+
+
+def test_worker_tracking_stale_imu_disables_active_backlash_hold(
+    tmp_path: Path,
+) -> None:
+    config = _config(emulate_stm32=False)
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    imu_states: LatestValue[ImuRuntimeState] = LatestValue()
+    backlash = BacklashCalibrationRuntime.load(
+        path=tmp_path / "backlash.json",
+        axes=config.axes,
+    )
+    backlash.save(
+        AxisBacklashDelay(1.0, 1.0),
+        AxisBacklashDelay(1.0, 1.0),
+    )
+    imu_states.publish(
+        _imu_state(
+            motion_x=ImuAxisMotionState(
+                moving=True, direction=1, redirected_timestamp_s=1.0
+            )
+        )
+    )
+    worker = TurretWorker(
+        config,
+        transport_factory=factory,
+        imu_states=imu_states,
+        backlash_calibration=backlash,
+    )
+    assert worker._recover_once()
+    try:
+        assert worker.motor_on()
+        for _ in range(10):
+            worker._process_ready_once()
+            if worker.current_state.motor_state is MotorState.ON:
+                break
+        assert worker.current_state.motor_state is MotorState.ON
+
+        assert worker.set_control_mode(TurretControlMode.TRACKING)
+        for _ in range(10):
+            worker._process_ready_once()
+            if worker.current_state.control_mode is TurretControlMode.TRACKING:
+                break
+        assert worker.current_state.control_mode is TurretControlMode.TRACKING
+
+        worker.submit_tracking_control(_tracking_sample(2.0, 1))
+        assert worker._process_motion_inputs()
+        worker.submit_tracking_control(_tracking_sample(-2.0, 2))
+        assert worker._process_motion_inputs()
+
+        controller = worker._controller
+        assert controller is not None
+        assert controller.pid_x.last_step is not None
+        assert not controller.pid_x.last_step.integrator_updated
+
+        imu_states.publish(_imu_state(fresh=False))
+        worker.submit_tracking_control(_tracking_sample(-2.0, 3))
+        assert worker._process_motion_inputs()
+        assert controller.pid_x.last_step is not None
+        assert controller.pid_x.last_step.integrator_updated
+    finally:
+        worker._close_transport()

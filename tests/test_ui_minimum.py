@@ -18,6 +18,11 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QDoubleSpinBox, QMessageBox, QScrollArea
 
 import navmin.ui.motion_calibration_window as motion_calibration_window_module
+from navmin.backlash_calibration import BacklashCalibrationRuntime
+from navmin.backlash_runtime import (
+    BacklashCalibrationPhase,
+    BacklashCalibrationState,
+)
 from navmin.calibration import load_stereo_calibration, stereo_camera_models
 from navmin.concurrency import (
     CameraSessionBarrierChannel,
@@ -35,6 +40,7 @@ from navmin.config.models import (
     KeyboardKeyBindingConfig,
     OperatorInputConfig,
     PidControllerConfig,
+    ProcessingScope,
     Stm32Config,
     TrackingControlConfig,
     TrackingVisualizationConfig,
@@ -102,6 +108,11 @@ from navmin.ui.video_view import (
     map_source_to_widget,
     project_control_prediction,
     reticle_segments,
+)
+from navmin.vision.focus_feedback import (
+    FocusFeedbackMode,
+    FocusFeedbackSample,
+    FocusFeedbackState,
 )
 from navmin.vision.processor import (
     DEFAULT_VISION_PROCESSOR_CLASS,
@@ -490,6 +501,14 @@ def _window(
     ui_config: UiConfig | None = None,
     persist_ui_config: Callable[[UiConfig], None] | None = None,
     apply_vt11_ui_config: Callable[[Vt11UiConfig], None] | None = None,
+    vision_processing_scope: ProcessingScope = ProcessingScope.MAIN_AND_PREVIEW,
+    apply_vision_processing_scope: (
+        Callable[[ProcessingScope, CameraRole], None] | None
+    ) = None,
+    focus_feedback_state_provider: Callable[[], FocusFeedbackState] | None = None,
+    set_focus_feedback_mode: (
+        Callable[[FocusFeedbackMode], FocusFeedbackState] | None
+    ) = None,
     apply_tracking_control_tuning: (
         Callable[[TrackingControlConfig], None] | None
     ) = None,
@@ -508,6 +527,11 @@ def _window(
     motion_calibration_runtime: MotionCalibrationRuntime | None = None,
     begin_motion_calibration_profile: Callable[[MotionProfile], None] | None = None,
     restore_motion_calibration_profile: Callable[[], None] | None = None,
+    backlash_calibration_runtime: BacklashCalibrationRuntime | None = None,
+    backlash_calibration_states: LatestValue[BacklashCalibrationState] | None = None,
+    start_backlash_calibration: Callable[[float], bool] | None = None,
+    cancel_backlash_calibration: Callable[[str], None] | None = None,
+    backlash_max_test_angle_deg: float | None = None,
     camera_motion_control_roles: frozenset[CameraRole] | None = None,
 ) -> tuple[
     MainWindow,
@@ -563,6 +587,10 @@ def _window(
         ),
         persist_ui_config=persist_ui_config,
         apply_vt11_ui_config=apply_vt11_ui_config,
+        vision_processing_scope=vision_processing_scope,
+        apply_vision_processing_scope=apply_vision_processing_scope,
+        focus_feedback_state_provider=focus_feedback_state_provider,
+        set_focus_feedback_mode=set_focus_feedback_mode,
         tracking_control_config=mediator.tracking_estimator.config,
         apply_tracking_control_tuning=(
             apply_tracking_control_tuning or (lambda _config: None)
@@ -585,6 +613,11 @@ def _window(
         motion_calibration_runtime=motion_calibration_runtime,
         begin_motion_calibration_profile=begin_motion_calibration_profile,
         restore_motion_calibration_profile=restore_motion_calibration_profile,
+        backlash_calibration_runtime=backlash_calibration_runtime,
+        backlash_calibration_states=backlash_calibration_states,
+        start_backlash_calibration=start_backlash_calibration,
+        cancel_backlash_calibration=cancel_backlash_calibration,
+        backlash_max_test_angle_deg=backlash_max_test_angle_deg,
         imu_states=imu_states,
         imu_controls=imu_controls,
         clock_ns=clock or _Clock(),
@@ -1385,6 +1418,245 @@ def test_video_view_tracking_diagnostics_are_exact_frame_and_main_only(
     preview.set_prepared_frame(prepared)
     preview.set_tracking_diagnostics(exact)
     assert preview.tracking_diagnostics is None
+
+
+def test_video_view_fps_uses_frame_identity_receive_time_and_resets(
+    qt_application: QApplication,
+) -> None:
+    view = VideoView(
+        camera=CameraRole.OVERVIEW,
+        preview=False,
+        stale_timeout_ns=500_000_000,
+        show_fps=True,
+    )
+
+    view.set_prepared_frame(
+        prepare_vision_frame(
+            _result(
+                CameraRole.OVERVIEW,
+                1,
+                frame_id=10,
+                timestamp_ns=1_000_000_000,
+            )
+        )
+    )
+    assert view.displayed_fps is None
+
+    view.set_prepared_frame(
+        prepare_vision_frame(
+            _result(
+                CameraRole.OVERVIEW,
+                1,
+                frame_id=20,
+                timestamp_ns=1_500_000_000,
+            )
+        )
+    )
+    assert view.displayed_fps == pytest.approx(20.0)
+
+    view.set_prepared_frame(
+        prepare_vision_frame(
+            _result(
+                CameraRole.OVERVIEW,
+                2,
+                frame_id=0,
+                timestamp_ns=2_000_000_000,
+            )
+        )
+    )
+    assert view.displayed_fps is None
+
+    view.set_camera(CameraRole.STEREO_LEFT)
+    assert view.displayed_fps is None
+
+
+def test_processing_scope_checkbox_follows_large_camera_and_uses_existing_scope(
+    qt_application: QApplication,
+) -> None:
+    applied: list[tuple[ProcessingScope, CameraRole]] = []
+    window, mediator, _turret, _bindings_value, _states = _window(
+        qt_application,
+        vision_processing_scope=ProcessingScope.MAIN_ONLY,
+        apply_vision_processing_scope=(
+            lambda scope, camera: applied.append((scope, camera))
+        ),
+    )
+
+    assert window.operator_window.detector_main_camera_only_checkbox.isChecked()
+
+    window.swap_main_preview()
+    assert mediator.main_camera is CameraRole.STEREO_LEFT
+    assert applied[-1] == (ProcessingScope.MAIN_ONLY, CameraRole.STEREO_LEFT)
+
+    window.operator_window.detector_main_camera_only_checkbox.setChecked(False)
+    qt_application.processEvents()
+    assert applied[-1] == (
+        ProcessingScope.MAIN_AND_PREVIEW,
+        CameraRole.STEREO_LEFT,
+    )
+    window.close()
+
+
+def test_focus_feedback_buttons_toggle_modes_and_show_current_best_percent(
+    qt_application: QApplication,
+) -> None:
+    holder = {
+        "state": FocusFeedbackState(
+            mode=FocusFeedbackMode.OFF,
+            session_id=0,
+            active_camera=None,
+            active_generation=None,
+            latest_sample=None,
+        )
+    }
+    requested: list[FocusFeedbackMode] = []
+
+    def set_mode(mode: FocusFeedbackMode) -> FocusFeedbackState:
+        requested.append(mode)
+        if mode is FocusFeedbackMode.OFF:
+            state = FocusFeedbackState(
+                mode=mode,
+                session_id=len(requested),
+                active_camera=None,
+                active_generation=None,
+                latest_sample=None,
+            )
+        else:
+            camera = (
+                CameraRole.STEREO_LEFT
+                if mode is FocusFeedbackMode.LEFT
+                else CameraRole.STEREO_RIGHT
+            )
+            sample = FocusFeedbackSample(
+                session_id=len(requested),
+                camera=camera,
+                generation=3,
+                frame_id=17,
+                receive_timestamp_ns=123_000_000,
+                raw_score=130.0,
+                smoothed_score=120.0,
+                best_score=150.0,
+                relative_score=0.8,
+                frequency_hz=1890.0,
+            )
+            state = FocusFeedbackState(
+                mode=mode,
+                session_id=len(requested),
+                active_camera=camera,
+                active_generation=3,
+                latest_sample=sample,
+            )
+        holder["state"] = state
+        return state
+
+    window, _mediator_value, _turret, _bindings_value, _states = _window(
+        qt_application,
+        include_right=True,
+        focus_feedback_state_provider=lambda: holder["state"],
+        set_focus_feedback_mode=set_mode,
+    )
+    operator = window.operator_window
+
+    assert not operator.focus_left_button.isChecked()
+    assert not operator.focus_right_button.isChecked()
+    assert "ВЫКЛ" in operator.focus_status_label.text()
+
+    operator.focus_left_button.click()
+    assert requested[-1] is FocusFeedbackMode.LEFT
+    assert operator.focus_left_button.isChecked()
+    assert not operator.focus_right_button.isChecked()
+    assert "текущий: 120.0" in operator.focus_status_label.text()
+    assert "лучший: 150.0" in operator.focus_status_label.text()
+    assert "80.0 %" in operator.focus_status_label.text()
+
+    operator.focus_left_button.click()
+    assert requested[-1] is FocusFeedbackMode.OFF
+    assert not operator.focus_left_button.isChecked()
+    assert not operator.focus_right_button.isChecked()
+
+    operator.focus_right_button.click()
+    assert requested[-1] is FocusFeedbackMode.RIGHT
+    assert not operator.focus_left_button.isChecked()
+    assert operator.focus_right_button.isChecked()
+    window.close()
+    assert requested[-1] is FocusFeedbackMode.OFF
+
+
+def test_hiding_operator_window_stops_active_focus_feedback(
+    qt_application: QApplication,
+) -> None:
+    state = FocusFeedbackState(
+        mode=FocusFeedbackMode.OFF,
+        session_id=0,
+        active_camera=None,
+        active_generation=None,
+        latest_sample=None,
+    )
+    requested: list[FocusFeedbackMode] = []
+
+    def set_mode(mode: FocusFeedbackMode) -> FocusFeedbackState:
+        nonlocal state
+        requested.append(mode)
+        active_camera = (
+            CameraRole.STEREO_LEFT
+            if mode is FocusFeedbackMode.LEFT
+            else CameraRole.STEREO_RIGHT
+            if mode is FocusFeedbackMode.RIGHT
+            else None
+        )
+        state = FocusFeedbackState(
+            mode=mode,
+            session_id=len(requested),
+            active_camera=active_camera,
+            active_generation=1 if active_camera is not None else None,
+            latest_sample=None,
+        )
+        return state
+
+    window, _mediator_value, _turret, _bindings_value, _states = _window(
+        qt_application,
+        include_right=True,
+        focus_feedback_state_provider=lambda: state,
+        set_focus_feedback_mode=set_mode,
+    )
+    operator = window.operator_window
+    operator.show()
+    qt_application.processEvents()
+    operator.focus_left_button.click()
+    assert requested[-1] is FocusFeedbackMode.LEFT
+
+    operator.hide()
+    qt_application.processEvents()
+    assert requested[-1] is FocusFeedbackMode.OFF
+    assert state.mode is FocusFeedbackMode.OFF
+    window.close()
+
+
+def test_focus_right_button_is_disabled_when_right_camera_is_unavailable(
+    qt_application: QApplication,
+) -> None:
+    state = FocusFeedbackState(
+        mode=FocusFeedbackMode.OFF,
+        session_id=0,
+        active_camera=None,
+        active_generation=None,
+        latest_sample=None,
+    )
+    window, _mediator_value, _turret, _bindings_value, _states = _window(
+        qt_application,
+        include_right=False,
+        focus_feedback_state_provider=lambda: state,
+        set_focus_feedback_mode=lambda mode: replace(
+            state,
+            mode=mode,
+            active_camera=(
+                CameraRole.STEREO_LEFT if mode is FocusFeedbackMode.LEFT else None
+            ),
+        ),
+    )
+    assert window.operator_window.focus_left_button.isEnabled()
+    assert not window.operator_window.focus_right_button.isEnabled()
+    window.close()
 
 
 def test_main_window_binds_tracking_diagnostics_only_to_matching_displayed_frame(
@@ -3192,14 +3464,15 @@ def test_control_hfov_ui_describes_immediate_relative_and_tracking_geometry(
     window, _mediator, _turret, _bindings_value, _states = _window(qt_application)
     operator = window.operator_window
 
-    assert operator.control_hfov_group.title() == "HFOV наведения"
+    assert operator.control_hfov_group.title() == "Поправка HFOV наведения"
     tooltip = operator.tracking_hfov_input.toolTip()
     assert "MOVE_RELATIVE" in tooltip
     assert "TRACKING" in tooltip
     assert "сразу после применения" in tooltip
     assert "stereo distance" in tooltip
     assert "калибровку движения" in tooltip
-    assert "HFOV наведения" in operator.tracking_hfov_status_label.text()
+    assert "Калибровочный HFOV: 6.300°" in operator.tracking_hfov_status_label.text()
+    assert "HFOV наведения: 6.300°" in operator.tracking_hfov_status_label.text()
     window.close()
 
 
@@ -3338,8 +3611,16 @@ def test_operator_tracking_hfov_uses_numeric_degrees_and_applies_runtime_overrid
     assert mediator.tracking_stereo_left_hfov_deg == pytest.approx(10.0)
     assert turret.invalidations == invalidations
     assert turret.stop_requests == stops
-    assert "10.000°" in operator.tracking_hfov_status_label.text()
+    assert "Калибровочный HFOV: 6.300°" in operator.tracking_hfov_status_label.text()
+    assert "HFOV наведения: 10.000°" in operator.tracking_hfov_status_label.text()
     assert operator.hfov_error_label.text() == ""
+
+    QTest.mouseClick(operator.tracking_hfov_reset_button, Qt.MouseButton.LeftButton)
+
+    assert mediator.tracking_stereo_left_hfov_deg == pytest.approx(6.3)
+    assert operator.tracking_hfov_input.value() == pytest.approx(6.3)
+    assert "Калибровочный HFOV: 6.300°" in operator.tracking_hfov_status_label.text()
+    assert "HFOV наведения: 6.300°" in operator.tracking_hfov_status_label.text()
     window.close()
 
 
@@ -4811,3 +5092,73 @@ def test_recording_control_prediction_uses_control_camera_model(
     assert window._recording_pending.control_prediction is not None
     window._stop_recording()
     window.close()
+
+
+def test_backlash_calibration_ui_starts_and_cancels_backend(
+    qt_application: QApplication,
+    tmp_path: Path,
+) -> None:
+    defaults = load_config(
+        Path(__file__).resolve().parents[1] / "config" / "defaults" / "navmin.json"
+    )
+    runtime = BacklashCalibrationRuntime.load(
+        path=tmp_path / "backlash.json",
+        axes=defaults.turret.axes,
+    )
+    states: LatestValue[BacklashCalibrationState] = LatestValue()
+    states.publish(
+        BacklashCalibrationState(
+            phase=BacklashCalibrationPhase.IDLE,
+            active=False,
+            message="Калибровка люфта не запущена.",
+        )
+    )
+    starts: list[float] = []
+    cancels: list[str] = []
+
+    def start(angle: float) -> bool:
+        starts.append(angle)
+        states.publish(
+            BacklashCalibrationState(
+                phase=BacklashCalibrationPhase.GYRO_BIAS,
+                active=True,
+                message="GY-85 bias",
+            )
+        )
+        return True
+
+    def cancel(reason: str) -> None:
+        cancels.append(reason)
+        states.publish(
+            BacklashCalibrationState(
+                phase=BacklashCalibrationPhase.CANCELLED,
+                active=False,
+                message=reason,
+                failure_reason=reason,
+            )
+        )
+
+    window, *_ = _window(
+        qt_application,
+        backlash_calibration_runtime=runtime,
+        backlash_calibration_states=states,
+        start_backlash_calibration=start,
+        cancel_backlash_calibration=cancel,
+        backlash_max_test_angle_deg=10.0,
+    )
+    assert window.backlash_calibration_window is not None
+    assert window.operator_window.backlash_calibration_button.isEnabled()
+
+    window.show_backlash_calibration_window()
+    calibration = window.backlash_calibration_window
+    calibration.start_button.click()
+    calibration.refresh_state()
+    assert starts == [pytest.approx(5.0)]
+    assert calibration.calibration_active
+    assert not calibration.start_button.isEnabled()
+    assert calibration.cancel_button.isEnabled()
+
+    calibration.cancel_button.click()
+    calibration.refresh_state()
+    assert cancels == ["остановлено оператором"]
+    assert not calibration.calibration_active

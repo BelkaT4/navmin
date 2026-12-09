@@ -24,6 +24,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from navmin.backlash_calibration import BacklashCalibrationRuntime
+from navmin.backlash_runtime import BacklashCalibrationState
 from navmin.concurrency import LatestValue
 from navmin.config.models import (
     AimingConfig,
@@ -31,6 +33,7 @@ from navmin.config.models import (
     InputBindingConfig,
     OperatorInputConfig,
     PidControllerConfig,
+    ProcessingScope,
     Stm32Config,
     TrackingControlConfig,
     TrackingVisualizationConfig,
@@ -74,8 +77,13 @@ from navmin.recording import (
 )
 from navmin.recording_adapter import assemble_recording_frame_packet
 from navmin.vision.candidate_selection import candidate_at_point
+from navmin.vision.focus_feedback import (
+    FocusFeedbackMode,
+    FocusFeedbackState,
+)
 from navmin.vision.processor import VisionProcessorSelection, VisionTrackingDiagnostics
 
+from .backlash_calibration_window import BacklashCalibrationWindow
 from .bridge import CameraUiBinding, UiStatePump
 from .imu_window import ImuWindow
 from .input_runtime import OperatorInputRuntime, OperatorInputSnapshot
@@ -182,12 +190,22 @@ class MainWindow(QMainWindow):
         tracking_control_config: TrackingControlConfig,
         apply_tracking_control_tuning: Callable[[TrackingControlConfig], None],
         ui_config: UiConfig | None = None,
+        tracking_stereo_left_nominal_hfov_deg: float | None = None,
         tracking_stereo_left_hfov_deg: float | None = None,
         apply_tracking_stereo_left_hfov_deg: Callable[[float], None] | None = None,
+        tracking_stereo_right_nominal_hfov_deg: float | None = None,
         tracking_stereo_right_hfov_deg: float | None = None,
         apply_tracking_stereo_right_hfov_deg: Callable[[float], None] | None = None,
         persist_ui_config: Callable[[UiConfig], None] | None = None,
         apply_vt11_ui_config: Callable[[Vt11UiConfig], None] | None = None,
+        vision_processing_scope: ProcessingScope = ProcessingScope.MAIN_AND_PREVIEW,
+        apply_vision_processing_scope: (
+            Callable[[ProcessingScope, CameraRole], None] | None
+        ) = None,
+        focus_feedback_state_provider: Callable[[], FocusFeedbackState] | None = None,
+        set_focus_feedback_mode: (
+            Callable[[FocusFeedbackMode], FocusFeedbackState] | None
+        ) = None,
         vision_processor_selections: Mapping[CameraRole, VisionProcessorSelection] | None = None,
         apply_vision_processor_selection: (
             Callable[[CameraRole, VisionProcessorSelection], None] | None
@@ -203,6 +221,11 @@ class MainWindow(QMainWindow):
         ) = None,
         start_video_latency_calibration: Callable[[], bool] | None = None,
         cancel_video_latency_calibration: Callable[[], None] | None = None,
+        backlash_calibration_runtime: BacklashCalibrationRuntime | None = None,
+        backlash_calibration_states: LatestValue[BacklashCalibrationState] | None = None,
+        start_backlash_calibration: Callable[[float], bool] | None = None,
+        cancel_backlash_calibration: Callable[[str], None] | None = None,
+        backlash_max_test_angle_deg: float | None = None,
         persist_tracking_visualization: (
             Callable[[TrackingVisualizationConfig], None] | None
         ) = None,
@@ -247,6 +270,10 @@ class MainWindow(QMainWindow):
         self._last_operator_joystick_backend_ok: bool | None = None
         self._persist_ui_config = persist_ui_config
         self._apply_vt11_ui_config = apply_vt11_ui_config
+        self._vision_processing_scope = vision_processing_scope
+        self._apply_vision_processing_scope = apply_vision_processing_scope
+        self._focus_feedback_state_provider = focus_feedback_state_provider
+        self._set_focus_feedback_mode_callback = set_focus_feedback_mode
         self._show_stereo_right_camera = bool(
             ui_config.show_stereo_right_camera
             and CameraRole.STEREO_RIGHT in self._available_cameras
@@ -256,6 +283,7 @@ class MainWindow(QMainWindow):
             and mediator.main_camera is CameraRole.STEREO_RIGHT
         ):
             mediator.select_main_camera(CameraRole.OVERVIEW)
+            self._apply_processing_scope()
             self._display_camera = CameraRole.OVERVIEW
         self._aiming_config = aiming_config
         self._on_apply_aiming_tuning = apply_aiming_tuning
@@ -293,6 +321,7 @@ class MainWindow(QMainWindow):
             camera=self._display_camera,
             preview=False,
             stale_timeout_ns=stale_timeout_ns,
+            show_fps=ui_config.show_fps,
             on_main_click=self._handle_main_click,
         )
         first_preview = preview_cameras[0]
@@ -301,12 +330,14 @@ class MainWindow(QMainWindow):
             camera=first_preview,
             preview=True,
             stale_timeout_ns=stale_timeout_ns,
+            show_fps=ui_config.show_fps,
             on_swap=self._select_first_preview,
         )
         self.preview_view_2 = VideoView(
             camera=second_preview,
             preview=True,
             stale_timeout_ns=stale_timeout_ns,
+            show_fps=ui_config.show_fps,
             on_swap=self._select_second_preview,
         )
         self.preview_view_2.setVisible(len(preview_cameras) > 1)
@@ -496,6 +527,27 @@ class MainWindow(QMainWindow):
                 start_calibration=start_video_latency_calibration,
                 cancel_calibration=cancel_video_latency_calibration,
             )
+        self.backlash_calibration_window: BacklashCalibrationWindow | None = None
+        if (
+            backlash_calibration_runtime is not None
+            and backlash_calibration_states is not None
+            and start_backlash_calibration is not None
+            and cancel_backlash_calibration is not None
+            and backlash_max_test_angle_deg is not None
+        ):
+            self.backlash_calibration_window = BacklashCalibrationWindow(
+                owner=self,
+                runtime=backlash_calibration_runtime,
+                states=backlash_calibration_states,
+                start_calibration=start_backlash_calibration,
+                cancel_calibration=cancel_backlash_calibration,
+                max_test_angle_deg=backlash_max_test_angle_deg,
+                motion_calibration_active=lambda: (
+                    self.motion_calibration_window is not None
+                    and self.motion_calibration_window.calibration_active
+                ),
+                start_timer=start_timer,
+            )
 
         self.operator_window = OperatorWindow(
             owner=self,
@@ -514,9 +566,15 @@ class MainWindow(QMainWindow):
             on_apply_tracking_control_tuning=self._apply_tracking_control_tuning,
             aiming_config=self._aiming_config,
             on_apply_aiming_tuning=self._apply_aiming_config,
+            tracking_stereo_left_nominal_hfov_deg=(
+                tracking_stereo_left_nominal_hfov_deg
+            ),
             tracking_stereo_left_hfov_deg=tracking_stereo_left_hfov_deg,
             on_apply_tracking_stereo_left_hfov_deg=(
                 apply_tracking_stereo_left_hfov_deg
+            ),
+            tracking_stereo_right_nominal_hfov_deg=(
+                tracking_stereo_right_nominal_hfov_deg
             ),
             tracking_stereo_right_hfov_deg=tracking_stereo_right_hfov_deg,
             on_apply_tracking_stereo_right_hfov_deg=(
@@ -526,6 +584,14 @@ class MainWindow(QMainWindow):
             on_tracking_visualization_changed=self._set_tracking_visualization,
             vt11_ui_config=self._ui_config.vt11,
             on_vt11_ui_config_changed=self._set_vt11_ui_config,
+            vision_processing_scope=self._vision_processing_scope,
+            on_vision_processing_scope_changed=self._set_vision_processing_scope,
+            focus_feedback_state=self._current_focus_feedback_state(),
+            on_focus_feedback_mode_changed=(
+                self._set_focus_feedback_mode
+                if self._set_focus_feedback_mode_callback is not None
+                else None
+            ),
             operator_input_config=self._ui_config.input,
             on_operator_input_config_changed=self._set_operator_input_config,
             on_capture_input_binding=self._start_input_binding_capture,
@@ -544,6 +610,11 @@ class MainWindow(QMainWindow):
             on_show_video_latency_calibration=(
                 self.show_video_latency_calibration_window
                 if self.video_latency_calibration_window is not None
+                else None
+            ),
+            on_show_backlash_calibration=(
+                self.show_backlash_calibration_window
+                if self.backlash_calibration_window is not None
                 else None
             ),
         )
@@ -593,12 +664,15 @@ class MainWindow(QMainWindow):
             self.operator_window.set_fullscreen_state(self.isFullScreen())
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._set_focus_feedback_mode(FocusFeedbackMode.OFF)
         self.operator_input_runtime.close()
         self._stop_recording()
         if self.motion_calibration_window is not None:
             self.motion_calibration_window.close()
         if self.video_latency_calibration_window is not None:
             self.video_latency_calibration_window.close()
+        if self.backlash_calibration_window is not None:
+            self.backlash_calibration_window.close()
         self.imu_window.close()
         self.operator_window.close()
         super().closeEvent(event)
@@ -633,6 +707,14 @@ class MainWindow(QMainWindow):
 
     def show_video_latency_calibration_window(self) -> None:
         window = self.video_latency_calibration_window
+        if window is None:
+            return
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def show_backlash_calibration_window(self) -> None:
+        window = self.backlash_calibration_window
         if window is None:
             return
         window.show()
@@ -674,6 +756,7 @@ class MainWindow(QMainWindow):
         self._set_aim_point_selection(False)
         if camera is not self._mediator.main_camera:
             self._mediator.select_main_camera(camera)
+            self._apply_processing_scope()
         self._display_camera = camera
         self._shown_main_camera = self._mediator.main_camera
         self._refresh_view_roles()
@@ -730,6 +813,46 @@ class MainWindow(QMainWindow):
         self._last_operator_motion_sample = sample
         self._last_operator_motion_submit_ns = timestamp_ns
 
+    @staticmethod
+    def _disabled_focus_feedback_state() -> FocusFeedbackState:
+        return FocusFeedbackState(
+            mode=FocusFeedbackMode.OFF,
+            session_id=0,
+            active_camera=None,
+            active_generation=None,
+            latest_sample=None,
+        )
+
+    def _current_focus_feedback_state(self) -> FocusFeedbackState:
+        provider = self._focus_feedback_state_provider
+        if provider is None:
+            return self._disabled_focus_feedback_state()
+        state = provider()
+        if not isinstance(state, FocusFeedbackState):
+            raise TypeError("focus_feedback_state_provider must return FocusFeedbackState")
+        return state
+
+    def _set_focus_feedback_mode(self, mode: FocusFeedbackMode) -> FocusFeedbackState:
+        if not isinstance(mode, FocusFeedbackMode):
+            raise TypeError("mode must be FocusFeedbackMode")
+        callback = self._set_focus_feedback_mode_callback
+        if callback is None:
+            state = self._disabled_focus_feedback_state()
+        else:
+            state = callback(mode)
+            if not isinstance(state, FocusFeedbackState):
+                raise TypeError("set_focus_feedback_mode must return FocusFeedbackState")
+        if hasattr(self, "operator_window"):
+            self.operator_window.set_focus_feedback_state(state)
+        return state
+
+    def _refresh_focus_feedback_presentation(self) -> None:
+        if not hasattr(self, "operator_window"):
+            return
+        self.operator_window.set_focus_feedback_state(
+            self._current_focus_feedback_state()
+        )
+
     def _set_vt11_ui_config(self, config: Vt11UiConfig) -> None:
         if not isinstance(config, Vt11UiConfig):
             raise TypeError("config must be Vt11UiConfig")
@@ -741,6 +864,27 @@ class MainWindow(QMainWindow):
         if self._persist_ui_config is not None:
             self._persist_ui_config(next_ui_config)
         self._ui_config = next_ui_config
+
+    def _set_vision_processing_scope(self, scope: ProcessingScope) -> None:
+        if not isinstance(scope, ProcessingScope):
+            raise TypeError("scope must be ProcessingScope")
+        if scope is self._vision_processing_scope:
+            return
+        previous = self._vision_processing_scope
+        self._vision_processing_scope = scope
+        try:
+            self._apply_processing_scope()
+        except Exception:
+            self._vision_processing_scope = previous
+            raise
+
+    def _apply_processing_scope(self) -> None:
+        if self._apply_vision_processing_scope is None:
+            return
+        self._apply_vision_processing_scope(
+            self._vision_processing_scope,
+            self._mediator.main_camera,
+        )
 
     def _set_operator_input_config(self, config: OperatorInputConfig) -> None:
         if not isinstance(config, OperatorInputConfig):
@@ -849,6 +993,7 @@ class MainWindow(QMainWindow):
             self._abort_motion_calibration("правая камера скрыта")
             self._set_aim_point_selection(False)
             self._mediator.select_main_camera(CameraRole.OVERVIEW)
+            self._apply_processing_scope()
             self._display_camera = CameraRole.OVERVIEW
             self._shown_main_camera = CameraRole.OVERVIEW
         if next_ui_config != self._ui_config and self._persist_ui_config is not None:
@@ -888,6 +1033,7 @@ class MainWindow(QMainWindow):
         if self._mediator.main_camera is not self._shown_main_camera:
             previous = self._shown_main_camera
             self._shown_main_camera = self._mediator.main_camera
+            self._apply_processing_scope()
             if self._display_camera is previous:
                 self._display_camera = self._mediator.main_camera
             self._refresh_view_roles()
@@ -898,6 +1044,7 @@ class MainWindow(QMainWindow):
         self._refresh_distance_presentation()
         self._refresh_aim_point()
         self._refresh_motion_calibration_guide()
+        self._refresh_focus_feedback_presentation()
         now_ns = self._clock_ns()
         for view in self._all_video_views():
             if view.isVisible():
