@@ -1,7 +1,7 @@
 {
   "schema-version": 11,
   "vision": {
-    "processing-scope": "main-and-preview",
+    "processing-scope": "main-only",
     "cameras": {
       "overview": {
         "enabled": true,
@@ -56,7 +56,8 @@
       }
     },
     "camera-stale-timeout-ms": 500,
-    "simulation-mode": false
+    "simulation-mode": false,
+    "opencv-threads": 4
   },
   "aiming": {
     "target-lost-timeout-ms": 2000,
@@ -70,8 +71,8 @@
         "y-px": 567
       },
       "stereo-right": {
-        "x-px": 345,
-        "y-px": 443
+        "x-px": 575,
+        "y-px": 508
       }
     }
   },
@@ -138,14 +139,14 @@
       }
     },
     "controller": {
-      "pid-kp-x": 2.0,
-      "pid-ki-x": 0.2,
+      "pid-kp-x": 3.0,
+      "pid-ki-x": 0.8,
       "pid-kd-x": 0.0,
-      "pid-kp-y": 2.0,
-      "pid-ki-y": 0.2,
+      "pid-kp-y": 3.0,
+      "pid-ki-y": 0.8,
       "pid-kd-y": 0.0,
-      "pid-integral-limit-x-deg-s": 800.0,
-      "pid-integral-limit-y-deg-s": 800.0
+      "pid-integral-limit-x-deg-s": 100.0,
+      "pid-integral-limit-y-deg-s": 100.0
     },
     "stm32": {
       "max-speed-x-deg-s": 800.0,
@@ -166,15 +167,15 @@
       "experimental-rev6": true,
       "low-light-blur-mode": true,
       "auto-select-candidate-on-first-click": true,
-      "candidate-click-tolerance-px": 15
+      "candidate-click-tolerance-px": 50
     },
     "input": {
       "enabled": true,
       "deadzone": 0.1,
-      "full-max-speed-x-deg-s": 50.0,
-      "full-max-speed-y-deg-s": 50.0,
-      "trim-max-speed-x-deg-s": 10.0,
-      "trim-max-speed-y-deg-s": 10.0,
+      "full-max-speed-x-deg-s": 15.0,
+      "full-max-speed-y-deg-s": 15.0,
+      "trim-max-speed-x-deg-s": 5.0,
+      "trim-max-speed-y-deg-s": 5.0,
       "bindings": {
         "left": {
           "binding-1": {
@@ -183,8 +184,8 @@
           },
           "binding-2": {
             "type": "joystick-axis",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
             "axis": 0,
             "direction": "negative"
           }
@@ -196,8 +197,8 @@
           },
           "binding-2": {
             "type": "joystick-axis",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
             "axis": 0,
             "direction": "positive"
           }
@@ -209,8 +210,8 @@
           },
           "binding-2": {
             "type": "joystick-axis",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
             "axis": 1,
             "direction": "negative"
           }
@@ -222,8 +223,8 @@
           },
           "binding-2": {
             "type": "joystick-axis",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
             "axis": 1,
             "direction": "positive"
           }
@@ -235,9 +236,9 @@
           },
           "binding-2": {
             "type": "joystick-button",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
-            "button": 4
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
+            "button": 6
           }
         },
         "crosshair-action": {
@@ -247,18 +248,18 @@
           },
           "binding-2": {
             "type": "joystick-button",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
-            "button": 5
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
+            "button": 7
           }
         },
         "aim-point-toggle": {
           "binding-1": null,
           "binding-2": {
             "type": "joystick-button",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
-            "button": 2
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
+            "button": 4
           }
         },
         "aim-point-left": {
@@ -268,8 +269,8 @@
           },
           "binding-2": {
             "type": "joystick-hat",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
             "hat": 0,
             "direction": "left"
           }
@@ -281,8 +282,8 @@
           },
           "binding-2": {
             "type": "joystick-hat",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
             "hat": 0,
             "direction": "right"
           }
@@ -294,8 +295,8 @@
           },
           "binding-2": {
             "type": "joystick-hat",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
             "hat": 0,
             "direction": "up"
           }
@@ -307,8 +308,8 @@
           },
           "binding-2": {
             "type": "joystick-hat",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
             "hat": 0,
             "direction": "down"
           }
@@ -317,17 +318,17 @@
           "binding-1": null,
           "binding-2": {
             "type": "joystick-button",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
-            "button": 8
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
+            "button": 11
           }
         },
         "toggle-motor": {
           "binding-1": null,
           "binding-2": {
             "type": "joystick-button",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
             "button": 1
           }
         },
@@ -335,8 +336,8 @@
           "binding-1": null,
           "binding-2": {
             "type": "joystick-button",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
             "button": 3
           }
         },
@@ -344,8 +345,8 @@
           "binding-1": null,
           "binding-2": {
             "type": "joystick-button",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
             "button": 10
           }
         },
@@ -356,8 +357,8 @@
           },
           "binding-2": {
             "type": "joystick-hat",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
             "hat": 0,
             "direction": "left"
           }
@@ -369,8 +370,8 @@
           },
           "binding-2": {
             "type": "joystick-hat",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
             "hat": 0,
             "direction": "right"
           }
@@ -378,10 +379,11 @@
         "cycle-camera": {
           "binding-1": null,
           "binding-2": {
-            "type": "joystick-button",
-            "device-guid": "0300e9944c050000c405000000810000",
-            "device-name": "Sony Computer Entertainment Wireless controller",
-            "button": 9
+            "type": "joystick-hat",
+            "device-guid": "03001669790000001c18000011010000",
+            "device-name": "ZhiXu Gamepad",
+            "hat": 0,
+            "direction": "up"
           }
         }
       }
