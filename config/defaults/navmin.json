@@ -67,7 +67,7 @@
   },
   "tracking-control": {
     "velocity-estimator": {
-      "window-ms": 200,
+      "window-ms": 300,
       "min-span-ms": 100,
       "min-samples": 4,
       "max-samples": 16,

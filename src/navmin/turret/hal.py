@@ -305,16 +305,21 @@ class TurretHal:
             drain_pending_config=False,
         )
         if self._response_ok(result):
-            # Relative target execution has no observable rate lifecycle.
-            with self._platform_zero_settle_lock:
-                bound_timestamp_ns = self._read_command_timestamp()
-                self._update_relative_motion_speed_bound_locked(
-                    preview=preview,
-                    timestamp_ns=bound_timestamp_ns,
-                )
-                self._clear_platform_zero_settle_locked()
-                self._platform_zero_recovery_required = True
-                self._platform_motion.invalidate()
+            effective_motion = (
+                preview.payload.delta_x_steps != 0
+                or preview.payload.delta_y_steps != 0
+            )
+            if effective_motion:
+                # Relative target execution has no observable rate lifecycle.
+                with self._platform_zero_settle_lock:
+                    bound_timestamp_ns = self._read_command_timestamp()
+                    self._update_relative_motion_speed_bound_locked(
+                        preview=preview,
+                        timestamp_ns=bound_timestamp_ns,
+                    )
+                    self._clear_platform_zero_settle_locked()
+                    self._platform_zero_recovery_required = True
+                    self._platform_motion.invalidate()
             self._record_confirmed_emergency(result)
         self._drain_pending_config_if_idle()
         return result

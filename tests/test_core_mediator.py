@@ -21,6 +21,7 @@ from navmin.contracts import (
     CameraState,
     CameraStatus,
     ClearTargetSelection,
+    ConfigUpdate,
     DistanceSource,
     FramePacket,
     FrameSourceTimestamp,
@@ -211,6 +212,7 @@ def _result(
     track_ids: tuple[int, ...] = (7,),
     timestamp_ns: int = 1000,
     velocity_x: float = 0.0,
+    bbox_x: float = 55.0,
     source_timestamp_ns: int | None = None,
 ) -> VisionResult:
     image = np.zeros((81, 101, 3), dtype=np.uint8)
@@ -233,7 +235,7 @@ def _result(
     tracked = tuple(
         TrackedObject(
             track_id,
-            BBox(55 + index * 10, 36, 10, 8),
+            BBox(bbox_x + index * 10, 36, 10, 8),
             velocity_x,
             0.0,
             3,
@@ -1064,6 +1066,61 @@ def test_uncovered_platform_history_disables_contributions_but_submits_pid_error
     assert not sample.rate_valid_x and not sample.rate_valid_y
     assert sample.prediction_offset_x_deg == 0.0
     assert sample.prediction_offset_y_deg == 0.0
+
+
+def test_tracking_visualization_becomes_predictive_at_observed_twelve_fps_cadence() -> None:
+    mediator, turret, _controls_value = _mediator(
+        mode=TurretControlMode.TRACKING
+    )
+    tracking_config = mediator.tracking_estimator.config
+    assert mediator.apply_tracking_control_config_update(
+        ConfigUpdate(
+            1,
+            replace(
+                tracking_config,
+                prediction=replace(
+                    tracking_config.prediction,
+                    enabled=True,
+                    horizon_ms=200,
+                ),
+            ),
+        )
+    )
+    assert mediator.accept_camera_session(_session(CameraRole.OVERVIEW, 1))
+    first = _result(
+        CameraRole.OVERVIEW,
+        1,
+        frame_id=1,
+        timestamp_ns=1_000_000_000,
+        bbox_x=55.0,
+    )
+    assert mediator.accept_vision_result(first)
+    request = _request(mediator, first)
+    assert mediator.accept_target_lifecycle_event(_acquired(request))
+
+    for frame_id, delta_ms, bbox_x in (
+        (2, 85, 57.0),
+        (3, 170, 59.0),
+        (4, 255, 61.0),
+    ):
+        assert mediator.accept_vision_result(
+            _result(
+                CameraRole.OVERVIEW,
+                1,
+                frame_id=frame_id,
+                timestamp_ns=1_000_000_000 + delta_ms * 1_000_000,
+                bbox_x=bbox_x,
+            )
+        )
+
+    sample = turret.tracking_controls[-1]
+    visualization = mediator.tracking_control_visualization
+    assert sample.rate_valid_x
+    assert sample.prediction_offset_x_deg != 0.0
+    assert visualization is not None
+    assert visualization.rate_valid_x
+    assert visualization.raw_prediction_offset_x_deg != 0.0
+    assert visualization.applied_prediction_offset_x_deg != 0.0
 
 
 def test_control_visualization_is_exact_frame_bound_and_cleared_on_new_select() -> None:

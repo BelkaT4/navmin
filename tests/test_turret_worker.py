@@ -367,6 +367,37 @@ def test_reconnect_preserves_motor_on_and_discards_old_motion() -> None:
         _shutdown(worker)
 
 
+def test_sim_zero_relative_click_before_motor_on_keeps_platform_model_valid() -> None:
+    endpoint = FakeStm32Endpoint()
+    factory = _RecordingFactory(endpoint)
+    worker = TurretWorker(_config(), transport_factory=factory)
+    worker.start()
+    try:
+        _wait_state(worker, TurretConnectionState.READY)
+        assert worker.platform_motion_snapshot().valid
+
+        history_start = len(endpoint.request_history)
+        worker.submit_move_relative(MoveRelativeCommand(0.0, 0.0))
+        deadline = monotonic() + 0.5
+        while not any(
+            request.command is CommandCode.MOVE_RELATIVE
+            for request in endpoint.request_history[history_start:]
+        ):
+            assert monotonic() < deadline
+            Event().wait(0.002)
+
+        assert worker.platform_motion_snapshot().valid
+        assert worker.set_control_mode(TurretControlMode.TRACKING)
+        _wait_until(
+            lambda: worker.current_state.control_mode is TurretControlMode.TRACKING
+        )
+        assert worker.motor_on()
+        _wait_until(lambda: worker.current_state.motor_state is MotorState.ON)
+        assert worker.platform_motion_snapshot().valid
+    finally:
+        _shutdown(worker)
+
+
 def test_status_idle_interval_is_one_second() -> None:
     from navmin.turret import worker as worker_module
 

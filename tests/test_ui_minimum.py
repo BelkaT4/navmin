@@ -54,6 +54,7 @@ from navmin.contracts import (
     CameraSessionStarted,
     CameraState,
     CameraStatus,
+    ConfigUpdate,
     DistanceResult,
     DistanceSource,
     FramePacket,
@@ -61,6 +62,7 @@ from navmin.contracts import (
     MoveRelativeCommand,
     OperatorControlMode,
     OperatorMotionSample,
+    PlatformMotionAnchor,
     PlatformMotionSnapshot,
     PlatformMotionSource,
     TargetAcquired,
@@ -185,6 +187,9 @@ class _FakeTurret:
         self.motor_on_requests = 0
         self.motor_off_requests = 0
         self.emergency_requests = 0
+        self.platform_snapshot = PlatformMotionSnapshot(
+            PlatformMotionSource.COMMAND_MODEL, False, ()
+        )
 
     @property
     def current_state(self) -> TurretState:
@@ -206,7 +211,7 @@ class _FakeTurret:
         self.invalidations += 1
 
     def platform_motion_snapshot(self) -> PlatformMotionSnapshot:
-        return PlatformMotionSnapshot(PlatformMotionSource.COMMAND_MODEL, False, ())
+        return self.platform_snapshot
 
     def set_control_mode(self, mode: TurretControlMode) -> bool:
         self.mode_requests.append(mode)
@@ -1919,6 +1924,85 @@ def test_control_prediction_uses_raw_forecast_when_control_is_disabled(
     view.close()
 
 
+def test_main_window_prediction_overlay_survives_observed_twelve_fps_cadence(
+    qt_application: QApplication,
+) -> None:
+    window, mediator, turret, bindings, _states = _window(
+        qt_application,
+        mode=TurretControlMode.TRACKING,
+        tracking_visualization_config=TrackingVisualizationConfig(False, False, True),
+    )
+    tracking_config = mediator.tracking_estimator.config
+    assert mediator.apply_tracking_control_config_update(
+        ConfigUpdate(
+            1,
+            replace(
+                tracking_config,
+                prediction=replace(
+                    tracking_config.prediction,
+                    enabled=True,
+                    horizon_ms=200,
+                ),
+            ),
+        )
+    )
+
+    turret.platform_snapshot = PlatformMotionSnapshot(
+        source=PlatformMotionSource.COMMAND_MODEL,
+        valid=True,
+        anchors=(
+            PlatformMotionAnchor(
+                timestamp_ns=900_000_000,
+                modeled_rate_x_deg_s=0.0,
+                modeled_rate_y_deg_s=0.0,
+                commanded_rate_x_deg_s=0.0,
+                commanded_rate_y_deg_s=0.0,
+                acceleration_x_deg_s2=100.0,
+                acceleration_y_deg_s2=100.0,
+            ),
+        ),
+    )
+
+    first = _result(
+        CameraRole.OVERVIEW,
+        1,
+        frame_id=1,
+        timestamp_ns=1_000_000_000,
+        objects=(TrackedObject(7, BBox(40, 15, 20, 20), 0.0, 0.0, 3),),
+    )
+    _publish_camera(window, bindings, first)
+    assert mediator.request_target_selection(first, 50.0, 25.0)
+    target = _publish_acquired(window, mediator, bindings)
+    assert target == TargetRef(CameraRole.OVERVIEW, 1, 7)
+
+    binding = bindings[CameraRole.OVERVIEW]
+    for frame_id, delta_ms, bbox_x in (
+        (2, 85, 42),
+        (3, 170, 44),
+        (4, 255, 46),
+    ):
+        binding.latest_result.publish(
+            _result(
+                CameraRole.OVERVIEW,
+                1,
+                frame_id=frame_id,
+                timestamp_ns=1_000_000_000 + delta_ms * 1_000_000,
+                objects=(
+                    TrackedObject(7, BBox(bbox_x, 15, 20, 20), 0.0, 0.0, 3),
+                ),
+            )
+        )
+        window.state_pump.pump_once()
+
+    visualization = mediator.tracking_control_visualization
+    assert visualization is not None
+    assert visualization.rate_valid_x
+    assert visualization.raw_prediction_offset_x_deg != 0.0
+    assert window.main_view.tracking_control_visualization == visualization
+    assert window.main_view.control_prediction_overlay is not None
+    window.close()
+
+
 def test_prediction_overlay_does_not_fill_target_bbox(
     qt_application: QApplication,
 ) -> None:
@@ -3405,7 +3489,7 @@ def test_operator_tracking_panel_queues_only_exposed_typed_runtime_fields(
     assert operator.ff_gain_x.singleStep() == 0.05
     assert not operator.prediction_enabled_checkbox.isChecked()
     assert "horizon_ms" not in operator.tracking_inputs
-    assert operator.tracking_inputs["window_ms"].value() == 200
+    assert operator.tracking_inputs["window_ms"].value() == 300
 
     operator.prediction_enabled_checkbox.setChecked(True)
     operator.tracking_inputs["window_ms"].setValue(250)

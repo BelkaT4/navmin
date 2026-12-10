@@ -724,6 +724,35 @@ def test_successful_relative_motion_invalidates_command_rate_model() -> None:
     assert not hal.platform_motion_snapshot.valid
 
 
+def test_zero_effective_relative_motion_preserves_valid_command_rate_model() -> None:
+    controller, hal, _, transport, _ = _stack()
+    controller.motor_off()
+    before = hal.platform_motion_snapshot
+    assert before.valid
+
+    transport.raw_write_history.clear()
+    controller.submit_move_relative(MoveRelativeCommand(0.01, 0.0))
+    controller.flush_pending_motion()
+
+    request = decode_request(transport.raw_write_history[-1])
+    assert request.command is CommandCode.MOVE_RELATIVE
+    assert request.payload == MoveRelativePayload(0, 0)
+    assert hal.platform_motion_snapshot == before
+
+
+def test_zero_effective_relative_motion_does_not_revalidate_unknown_rate_model() -> None:
+    controller, hal, _, _, _ = _stack()
+    controller.motor_off()
+    controller.submit_move_relative(MoveRelativeCommand(1.0, 0.0))
+    controller.flush_pending_motion()
+    assert not hal.platform_motion_snapshot.valid
+
+    controller.submit_move_relative(MoveRelativeCommand(0.01, 0.0))
+    controller.flush_pending_motion()
+
+    assert not hal.platform_motion_snapshot.valid
+
+
 def test_relative_to_tracking_without_relative_move_does_not_zero_settle() -> None:
     controller, hal, _, _, clock = _stack()
     controller.motor_on()

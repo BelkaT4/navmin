@@ -103,6 +103,34 @@ def test_minimum_sample_count_and_span_are_independent_gates() -> None:
     )
 
 
+def test_default_window_supports_observed_twelve_fps_tracking_cadence() -> None:
+    config = _config()
+    estimator = TrackingEstimator(
+        replace(
+            config,
+            prediction=replace(config.prediction, enabled=True, horizon_ms=200),
+        )
+    )
+
+    diagnostics = None
+    for time_ms in (0, 85, 170, 255):
+        time_s = time_ms / 1000.0
+        diagnostics = _observe(
+            estimator,
+            time_ms,
+            2.0 + 10.0 * time_s,
+            0.0,
+        )
+
+    assert diagnostics is not None
+    assert estimator.config.velocity_estimator.window_ms == 300
+    assert diagnostics.x.sample_count == 4
+    assert diagnostics.x.actual_span_ms == 255.0
+    assert diagnostics.x.valid
+    assert diagnostics.x.relative_rate_deg_s == pytest.approx(10.0)
+    assert diagnostics.x.raw_prediction_offset_deg == pytest.approx(2.0)
+
+
 def test_window_evicts_samples_strictly_older_than_cutoff() -> None:
     estimator = TrackingEstimator(
         _config(window_ms=100, min_span_ms=1, min_samples=2, max_samples=10)

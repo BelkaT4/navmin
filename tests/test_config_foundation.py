@@ -1762,3 +1762,23 @@ def test_platform_motion_video_latency_requires_application_restart() -> None:
 
     assert path in changed_config_paths(old, new)
     assert config_apply_policy(path) is ConfigApplyPolicy.APPLICATION_RESTART
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    (
+        "config/navmin.json",
+        "config/defaults/navmin.json",
+        "config/day/navmin.json",
+        "config/thermal/navmin.json",
+    ),
+)
+def test_shipping_tracking_profiles_use_realistic_estimator_window(
+    relative_path: str,
+) -> None:
+    config = load_config(Path(__file__).resolve().parents[1] / relative_path)
+
+    estimator = config.tracking_control.velocity_estimator
+    assert estimator.window_ms == 300
+    assert estimator.min_samples == 4
+    assert estimator.min_span_ms == 100
