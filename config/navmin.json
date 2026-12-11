@@ -10,7 +10,8 @@
           "bind-address": "0.0.0.0",
           "port": 8888,
           "buffer-size": 1,
-          "timestamp-mode": "sensor-rtp-pts"
+          "timestamp-mode": "sensor-rtp-pts",
+          "frames-already-corrected": true
         },
         "processing-enabled": true,
         "vision-processor-class": "Vt11VisionProcessor",
@@ -24,7 +25,8 @@
           "bind-address": "0.0.0.0",
           "port": 8889,
           "buffer-size": 1,
-          "timestamp-mode": "sensor-rtp-pts"
+          "timestamp-mode": "sensor-rtp-pts",
+          "frames-already-corrected": true
         },
         "processing-enabled": true,
         "vision-processor-class": "Vt11VisionProcessor",
@@ -37,7 +39,8 @@
           "bind-address": "0.0.0.0",
           "port": 8890,
           "buffer-size": 1,
-          "timestamp-mode": "sensor-rtp-pts"
+          "timestamp-mode": "sensor-rtp-pts",
+          "frames-already-corrected": true
         },
         "processing-enabled": true,
         "vision-processor-class": "Vt11VisionProcessor",

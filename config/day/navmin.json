@@ -9,7 +9,8 @@
           "type": "rtp-jpeg",
           "bind-address": "0.0.0.0",
           "port": 8888,
-          "buffer-size": 1
+          "buffer-size": 1,
+          "frames-already-corrected": true
         },
         "processing-enabled": true,
         "vision-processor-class": "Vt11VisionProcessor",
@@ -22,7 +23,8 @@
           "type": "rtp-jpeg",
           "bind-address": "0.0.0.0",
           "port": 8889,
-          "buffer-size": 1
+          "buffer-size": 1,
+          "frames-already-corrected": true
         },
         "processing-enabled": true,
         "vision-processor-class": "Vt11VisionProcessor",
@@ -34,7 +36,8 @@
           "type": "rtp-jpeg",
           "bind-address": "0.0.0.0",
           "port": 8891,
-          "buffer-size": 1
+          "buffer-size": 1,
+          "frames-already-corrected": true
         },
         "processing-enabled": false,
         "vision-processor-class": "Legacy14VisionProcessor"
