@@ -94,6 +94,9 @@ def run_ui(
     imu_states: LatestValue[ImuRuntimeState] | None = None,
     imu_controls: ImuCalibrationControls | None = None,
     show_diagnostic_clock: bool = False,
+    stereo_distance_method: str = "sgbm",
+    persist_stereo_distance_method: Callable[[str], None] | None = None,
+    stereo_point_probe: Callable[[float, float], float | None] | None = None,
     argv: Sequence[str] = (),
 ) -> int:
     """Run only the Qt UI; application composition owns all workers."""
@@ -146,6 +149,9 @@ def run_ui(
         imu_states=imu_states,
         imu_controls=imu_controls,
         show_diagnostic_clock=show_diagnostic_clock,
+        stereo_distance_method=stereo_distance_method,
+        persist_stereo_distance_method=persist_stereo_distance_method,
+        stereo_point_probe=stereo_point_probe,
     )
     window.showFullScreen()
     return application.exec()

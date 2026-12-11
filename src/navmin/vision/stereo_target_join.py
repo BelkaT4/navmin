@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -19,6 +20,8 @@ from navmin.contracts import (
 
 from .stereo_pairing import StereoFramePair, StereoPairer
 from .stereo_timestamp_pairing import TimestampStereoFramePair, TimestampStereoPairer
+
+LOGGER = logging.getLogger(__name__)
 
 
 class StereoPairingKind(Enum):
@@ -39,6 +42,7 @@ class StereoTargetObservation:
     intent_revision: int
     pair: StereoTargetPair
     roi: BBox
+    right_roi: BBox | None = None
     pairing_kind: StereoPairingKind = StereoPairingKind.EXACT
 
     def __post_init__(self) -> None:
@@ -91,14 +95,18 @@ class StereoTargetJoiner:
     def __init__(
         self,
         observation_sink: Callable[[StereoTargetObservation], object] | None = None,
+        *,
+        require_right_result: bool = False,
     ) -> None:
         self._lock = Lock()
         self._left_generation: int | None = None
         self._target: TargetRef | None = None
         self._intent_revision = 0
         self._observation_sink = observation_sink
+        self._require_right_result = bool(require_right_result)
         self._pending_pair: StereoTargetPair | None = None
         self._pending_result: VisionResult | None = None
+        self._pending_right_result: VisionResult | None = None
         self.observations: InvalidatableLatest[StereoTargetObservation] = (
             InvalidatableLatest()
         )
@@ -263,11 +271,26 @@ class StereoTargetJoiner:
             self._clear_inputs_locked()
             self.observations.invalidate()
 
+    def offer_right_vision_result(self, result: VisionResult) -> None:
+        """Keep the newest right-camera detector result for detector stereo mode."""
+        if not isinstance(result, VisionResult):
+            raise TypeError("result must be VisionResult")
+        if result.frame.camera is not CameraRole.STEREO_RIGHT:
+            return
+        with self._lock:
+            if self._left_generation is None or result.frame.generation != self._left_generation:
+                return
+            self._pending_right_result = result
+            observation = self._try_join_locked()
+        self._notify_observation(observation)
+
     def _try_join_locked(self) -> StereoTargetObservation | None:
         pair = self._pending_pair
         result = self._pending_result
         target = self._target
         if pair is None or result is None or target is None:
+            return None
+        if self._require_right_result and self._pending_right_result is None:
             return None
 
         left = pair.left
@@ -301,11 +324,29 @@ class StereoTargetJoiner:
             self.observations.invalidate()
             return None
 
+        right_roi = None
+        right_result = self._pending_right_result
+        if right_result is not None:
+            right_frame = right_result.frame
+            if (
+                right_frame.generation == pair.right.generation
+                and right_frame.frame_id == pair.right.frame_id
+                and right_frame.capture_id == pair.right.capture_id
+                and right_frame.receive_timestamp_ns == pair.right.receive_timestamp_ns
+                and right_result.tracked_objects
+            ):
+                right_tracked = next(
+                    (item for item in right_result.tracked_objects if item.track_id == target.track_id),
+                    right_result.tracked_objects[0],
+                )
+                right_roi = right_tracked.bbox
+
         observation = StereoTargetObservation(
             target=target,
             intent_revision=self._intent_revision,
             pair=pair,
             roi=tracked.bbox,
+            right_roi=right_roi,
             pairing_kind=(
                 StereoPairingKind.EXACT
                 if isinstance(pair, StereoFramePair)
@@ -314,6 +355,14 @@ class StereoTargetJoiner:
         )
         self.observations.publish(observation)
         self._target_observations_emitted += 1
+        LOGGER.debug(
+            "STEREO_JOIN frame=%s pair=%s left_roi=%s right_roi=%s target=%s",
+            pair.left.frame_id,
+            observation.pairing_kind.value,
+            tracked.bbox,
+            right_roi,
+            target.track_id,
+        )
         return observation
 
     def _discard_older_frame_locked(self, pair_frame_id: int, result_frame_id: int) -> None:
@@ -338,6 +387,7 @@ class StereoTargetJoiner:
     def _clear_inputs_locked(self) -> None:
         self._pending_pair = None
         self._pending_result = None
+        self._pending_right_result = None
 
     def _count_pending_discards_locked(self) -> None:
         if self._pending_pair is not None:

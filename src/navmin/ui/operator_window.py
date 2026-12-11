@@ -152,6 +152,9 @@ class OperatorWindow(QWidget):
         on_show_motion_calibration: Callable[[], None] | None = None,
         on_show_video_latency_calibration: Callable[[], None] | None = None,
         on_show_backlash_calibration: Callable[[], None] | None = None,
+        on_start_stereo_point_probe: Callable[[], None] | None = None,
+        stereo_distance_method: str = "sgbm",
+        on_stereo_distance_method_changed: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(owner, Qt.WindowType.Tool)
         self._on_toggle_fullscreen = on_toggle_fullscreen
@@ -160,6 +163,8 @@ class OperatorWindow(QWidget):
         self._on_show_aim_point = on_show_aim_point
         self._on_reset_aim_point = on_reset_aim_point
         self._on_show_stereo_right_camera_changed = on_show_stereo_right_camera_changed
+        self._on_start_stereo_point_probe = on_start_stereo_point_probe
+        self._on_stereo_distance_method_changed = on_stereo_distance_method_changed
         self._syncing_show_right_camera = False
         self._on_apply_pid_tuning = on_apply_pid_tuning
         self._stm32_config = stm32_config
@@ -233,6 +238,16 @@ class OperatorWindow(QWidget):
         self.show_right_camera_checkbox.stateChanged.connect(
             self._apply_show_right_camera
         )
+        self.stereo_distance_method_combo = QComboBox()
+        self.stereo_distance_method_combo.addItem("SGBM", "sgbm")
+        self.stereo_distance_method_combo.addItem("Детектор", "detector")
+        index = self.stereo_distance_method_combo.findData(stereo_distance_method)
+        self.stereo_distance_method_combo.setCurrentIndex(max(0, index))
+        self.stereo_distance_method_combo.currentIndexChanged.connect(
+            self._apply_stereo_distance_method
+        )
+        self.stereo_point_probe_button = QPushButton("Включить режим «ТОЧКА»")
+        self.stereo_point_probe_button.clicked.connect(self._start_stereo_point_probe)
         self.camera_error_label = QLabel("")
         self.camera_error_label.setWordWrap(True)
         self.use_camera_time_for_tracking_checkbox = QCheckBox(
@@ -894,6 +909,18 @@ class OperatorWindow(QWidget):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.addWidget(self.show_right_camera_checkbox)
+        stereo_group = QGroupBox("Стерео-дальность")
+        stereo_layout = QGridLayout(stereo_group)
+        stereo_layout.addWidget(QLabel("Метод расчёта"), 0, 0)
+        stereo_layout.addWidget(self.stereo_distance_method_combo, 0, 1)
+        stereo_note = QLabel(
+            "SGBM или Детектор. Настройка общая для стереопары. "
+            "После смены метода перезапустите NavMin."
+        )
+        stereo_note.setWordWrap(True)
+        stereo_layout.addWidget(stereo_note, 1, 0, 1, 2)
+        stereo_layout.addWidget(self.stereo_point_probe_button, 2, 0, 1, 2)
+        layout.addWidget(stereo_group)
         if CameraRole.STEREO_RIGHT not in self._available_cameras:
             disabled_note = QLabel(
                 "Правая камера отключена в конфигурации запуска; настройка отображения "
@@ -930,6 +957,15 @@ class OperatorWindow(QWidget):
 
         layout.addStretch(1)
         return page
+
+    def _apply_stereo_distance_method(self, _index: int) -> None:
+        method = self.stereo_distance_method_combo.currentData()
+        if isinstance(method, str) and self._on_stereo_distance_method_changed:
+            self._on_stereo_distance_method_changed(method)
+
+    def _start_stereo_point_probe(self) -> None:
+        if self._on_start_stereo_point_probe:
+            self._on_start_stereo_point_probe()
 
     def _turret_page(self) -> QWidget:
         page = QWidget()

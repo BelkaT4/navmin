@@ -174,7 +174,57 @@ class _OpenCvMapCorrector:
         return corrected
 
 
-def overview_corrector(calibration: OverviewCalibration) -> _FrameCorrector:
+class _AlreadyCorrectedFrameCorrector:
+    """Validate and preserve frames already rectified by their camera source."""
+
+    def __init__(
+        self,
+        *,
+        image_width: int,
+        image_height: int,
+        camera_model: CameraModel,
+    ) -> None:
+        self._width = image_width
+        self._height = image_height
+        self.camera_model = camera_model
+
+    def correct(self, image: np.ndarray) -> np.ndarray:
+        if not isinstance(image, np.ndarray):
+            raise WorkingFrameError("decoded frame must be numpy.ndarray")
+        if image.dtype != np.uint8:
+            raise WorkingFrameError("decoded frame must use uint8 pixels")
+        if image.ndim != 3 or image.shape[2] != 3:
+            raise WorkingFrameError(
+                f"decoded frame must be BGR HxWx3, got shape={image.shape!r}"
+            )
+        actual = (image.shape[1], image.shape[0])
+        expected = (self._width, self._height)
+        if actual != expected:
+            raise WorkingFrameError(
+                f"source resolution {actual[0]}x{actual[1]} does not match "
+                f"calibration {self._width}x{self._height}"
+            )
+        corrected = (
+            image
+            if image.flags.c_contiguous and not image.flags.writeable
+            else np.array(image, dtype=np.uint8, order="C", copy=True)
+        )
+        corrected.flags.writeable = False
+        return corrected
+
+
+def overview_corrector(
+    calibration: OverviewCalibration,
+    *,
+    frames_already_corrected: bool = False,
+) -> _FrameCorrector:
+    camera_model = overview_camera_model(calibration)
+    if frames_already_corrected:
+        return _AlreadyCorrectedFrameCorrector(
+            image_width=calibration.image_width,
+            image_height=calibration.image_height,
+            camera_model=camera_model,
+        )
     size = (calibration.image_width, calibration.image_height)
     map_x, map_y = cv2.fisheye.initUndistortRectifyMap(
         np.asarray(calibration.K, dtype=np.float64),
@@ -189,11 +239,22 @@ def overview_corrector(calibration: OverviewCalibration) -> _FrameCorrector:
         image_height=calibration.image_height,
         map_x=map_x,
         map_y=map_y,
-        camera_model=overview_camera_model(calibration),
+        camera_model=camera_model,
     )
 
 
-def stereo_left_corrector(calibration: StereoCalibration) -> _FrameCorrector:
+def stereo_left_corrector(
+    calibration: StereoCalibration,
+    *,
+    frames_already_corrected: bool = False,
+) -> _FrameCorrector:
+    left_model, _right_model = stereo_camera_models(calibration)
+    if frames_already_corrected:
+        return _AlreadyCorrectedFrameCorrector(
+            image_width=calibration.image_width,
+            image_height=calibration.image_height,
+            camera_model=left_model,
+        )
     size = (calibration.image_width, calibration.image_height)
     map_x, map_y = cv2.initUndistortRectifyMap(
         np.asarray(calibration.K_left, dtype=np.float64),
@@ -203,7 +264,6 @@ def stereo_left_corrector(calibration: StereoCalibration) -> _FrameCorrector:
         size,
         cv2.CV_32FC1,
     )
-    left_model, _right_model = stereo_camera_models(calibration)
     return _OpenCvMapCorrector(
         image_width=calibration.image_width,
         image_height=calibration.image_height,
@@ -213,7 +273,18 @@ def stereo_left_corrector(calibration: StereoCalibration) -> _FrameCorrector:
     )
 
 
-def stereo_right_corrector(calibration: StereoCalibration) -> _FrameCorrector:
+def stereo_right_corrector(
+    calibration: StereoCalibration,
+    *,
+    frames_already_corrected: bool = False,
+) -> _FrameCorrector:
+    _left_model, right_model = stereo_camera_models(calibration)
+    if frames_already_corrected:
+        return _AlreadyCorrectedFrameCorrector(
+            image_width=calibration.image_width,
+            image_height=calibration.image_height,
+            camera_model=right_model,
+        )
     size = (calibration.image_width, calibration.image_height)
     map_x, map_y = cv2.initUndistortRectifyMap(
         np.asarray(calibration.K_right, dtype=np.float64),
@@ -223,7 +294,6 @@ def stereo_right_corrector(calibration: StereoCalibration) -> _FrameCorrector:
         size,
         cv2.CV_32FC1,
     )
-    _left_model, right_model = stereo_camera_models(calibration)
     return _OpenCvMapCorrector(
         image_width=calibration.image_width,
         image_height=calibration.image_height,

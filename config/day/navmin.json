@@ -29,15 +29,16 @@
         "vision-processor-profile": "day"
       },
       "stereo-right": {
-        "enabled": false,
+        "enabled": true,
         "source": {
           "type": "rtp-jpeg",
           "bind-address": "0.0.0.0",
-          "port": 8891,
+          "port": 8890,
           "buffer-size": 1
         },
-        "processing-enabled": false,
-        "vision-processor-class": "Legacy14VisionProcessor"
+        "processing-enabled": true,
+        "vision-processor-class": "Vt11VisionProcessor",
+        "vision-processor-profile": "day"
       }
     },
     "distance": {
@@ -48,7 +49,8 @@
         "stereo-enabled": false,
         "right-frame-buffer-size": 4,
         "pair-timeout-ms": 100,
-        "calibration-file": "../calibration/stereo.json"
+        "calibration-file": "../calibration/stereo.json",
+        "method": "sgbm"
       }
     },
     "camera-stale-timeout-ms": 500,

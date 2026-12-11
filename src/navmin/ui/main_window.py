@@ -235,6 +235,9 @@ class MainWindow(QMainWindow):
         imu_states: LatestValue[ImuRuntimeState] | None = None,
         imu_controls: ImuCalibrationControls | None = None,
         frame_preparer: Callable[[VisionResult], PreparedVisionFrame] = prepare_vision_frame,
+        stereo_distance_method: str = "sgbm",
+        persist_stereo_distance_method: Callable[[str], None] | None = None,
+        stereo_point_probe: Callable[[float, float], float | None] | None = None,
         start_timer: bool = True,
         start_fullscreen: bool = True,
     ) -> None:
@@ -254,6 +257,9 @@ class MainWindow(QMainWindow):
             camera for camera in _DISPLAY_CAMERA_ORDER if camera in self._camera_bindings
         )
         self._display_camera = mediator.main_camera
+        self._stereo_point_probe = stereo_point_probe
+        self._stereo_point_probe_active = False
+        self._stereo_point_distance_m: float | None = None
         if ui_config is None:
             ui_config = UiConfig(
                 default_camera=mediator.main_camera,
@@ -617,6 +623,9 @@ class MainWindow(QMainWindow):
                 if self.backlash_calibration_window is not None
                 else None
             ),
+            on_start_stereo_point_probe=self.start_stereo_point_probe,
+            stereo_distance_method=stereo_distance_method,
+            on_stereo_distance_method_changed=persist_stereo_distance_method,
         )
 
         self.operator_input_runtime = OperatorInputRuntime(
@@ -1169,6 +1178,23 @@ class MainWindow(QMainWindow):
         self._mediator.set_distance_mode(mode)
         self._refresh_distance_presentation()
 
+    def start_stereo_point_probe(self) -> None:
+        self._stereo_point_probe_active = True
+        self._stereo_point_distance_m = None
+        self.operator_window.hide()
+
+    def _finish_stereo_point_probe(self, x_px: float, y_px: float) -> None:
+        if not self._stereo_point_probe_active:
+            return
+        distance = (
+            None
+            if self._stereo_point_probe is None
+            else self._stereo_point_probe(x_px, y_px)
+        )
+        self._stereo_point_distance_m = distance
+        self._stereo_point_probe_active = False
+        self._refresh_distance_presentation()
+
     def _manual_distance_changed(self, value_m: int) -> None:
         if self._syncing_distance_controls:
             return
@@ -1210,6 +1236,10 @@ class MainWindow(QMainWindow):
                 self.distance_value_label.setText("—")
             elif mode is DistanceMeasurementMode.CONSTANT:
                 self.distance_value_label.setText(f"{manual_distance_m} м")
+            elif self._stereo_point_distance_m is not None:
+                self.distance_value_label.setText(
+                    f"{self._stereo_point_distance_m:.2f} м"
+                )
             else:
                 self.distance_value_label.setText(
                     "—"
@@ -1403,6 +1433,12 @@ class MainWindow(QMainWindow):
         y_px: float,
     ) -> None:
         if displayed_result is not self.main_view.displayed_result:
+            return
+        if self._stereo_point_probe_active:
+            if displayed_result.frame.camera is CameraRole.STEREO_LEFT:
+                self._finish_stereo_point_probe(x_px, y_px)
+            else:
+                self._stereo_point_probe_active = False
             return
         if not self.main_view.interaction_allowed(
             self._mediator.session_gate,

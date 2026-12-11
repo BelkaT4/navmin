@@ -30,6 +30,7 @@ from navmin.config.models import (
     PidControllerConfig,
     ProcessingScope,
     RtpJpegSourceConfig,
+    StereoDistanceMethod,
     Stm32Config,
     TrackingControlConfig,
     TrackingVisualizationConfig,
@@ -242,6 +243,7 @@ class UiRuntimeDependencies:
     start_backlash_calibration: Callable[[float], bool] | None = None
     cancel_backlash_calibration: Callable[[str], None] | None = None
     backlash_max_test_angle_deg: float | None = None
+    stereo_point_probe: Callable[[float, float], float | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -474,6 +476,7 @@ class ApplicationRuntime:
             backlash_max_test_angle_deg=recommended_max_test_angle_deg(
                 turret_config.axes
             ),
+            stereo_point_probe=self.diagnose_stereo_point,
         )
         self._active_components: set[str] = set()
         self._start_attempted = False
@@ -498,6 +501,44 @@ class ApplicationRuntime:
     @property
     def ui_dependencies(self) -> UiRuntimeDependencies:
         return self._ui_dependencies
+
+    def diagnose_stereo_point(self, x_px: float, y_px: float) -> float | None:
+        """Measure one clicked Stereo Left point using the latest stereo pair."""
+        pair = None
+        if self.stereo_pairer is not None:
+            pair = self.stereo_pairer.latest_pair
+        if pair is None and self.stereo_timestamp_pairer is not None:
+            pair = self.stereo_timestamp_pairer.latest_pair
+        if pair is None:
+            return None
+        from navmin.vision.stereo_distance import (
+            StereoDistanceFailure,
+            StereoSgbmSettings,
+            compute_sgbm_disparity,
+            reproject_disparity_point,
+        )
+        disparity = compute_sgbm_disparity(
+            pair.left.image, pair.right.image, StereoSgbmSettings()
+        )
+        xi, yi = int(round(x_px)), int(round(y_px))
+        if yi < 0 or xi < 0 or yi >= disparity.shape[0] or xi >= disparity.shape[1]:
+            return None
+        samples = [
+            float(disparity[y, x])
+            for y in range(max(0, yi - 4), min(disparity.shape[0], yi + 5))
+            for x in range(max(0, xi - 4), min(disparity.shape[1], xi + 5))
+            if math.isfinite(float(disparity[y, x])) and float(disparity[y, x]) > 0.0
+        ]
+        if not samples:
+            return None
+        point = reproject_disparity_point(
+            self.stereo_calibration,
+            x_px=x_px,
+            y_px=y_px,
+            disparity_px=sorted(samples)[len(samples) // 2],
+            length_scale_to_m=self.stereo_calibration.length_scale_to_m,
+        )
+        return None if isinstance(point, StereoDistanceFailure) else point.distance_m
 
     def focus_feedback_state(self) -> FocusFeedbackState:
         """Return the current optical-focus feedback state for UI presentation."""
@@ -1178,9 +1219,11 @@ def build_application_runtime(
         )
         stereo_distance_worker = StereoDistanceWorker(
             calibration=stereo_calibration,
+            method=stereo_config.method,
         )
         stereo_target_joiner = StereoTargetJoiner(
-            stereo_distance_worker.submit_observation
+            stereo_distance_worker.submit_observation,
+            require_right_result=stereo_config.method is StereoDistanceMethod.DETECTOR,
         )
         stereo_pairing_sink = StereoPairingTargetJoinSink(
             stereo_pairer,

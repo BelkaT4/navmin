@@ -52,7 +52,8 @@
         "stereo-enabled": true,
         "right-frame-buffer-size": 4,
         "pair-timeout-ms": 100,
-        "calibration-file": "calibration/stereo.json"
+        "calibration-file": "calibration/stereo.json",
+        "method": "detector"
       }
     },
     "camera-stale-timeout-ms": 500,

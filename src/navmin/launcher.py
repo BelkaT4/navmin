@@ -18,6 +18,7 @@ from navmin.calibration import (
     stereo_right_horizontal_fov_deg,
 )
 from navmin.config import AppConfig, ConfigManager, config_to_mapping, load_config
+from navmin.config.models import StereoDistanceMethod
 from navmin.contracts import CameraRole
 from navmin.diagnostic_logging import diagnostic_events_enabled, emit_event
 from navmin.imu import ImuCalibration
@@ -538,6 +539,26 @@ def run_loaded_application(
             apply_vision_processor_selection = persist_and_apply_vision_processor
             apply_vision_processing_scope = persist_and_apply_vision_processing_scope
 
+            def persist_and_apply_stereo_distance_method(method: str) -> None:
+                selected = StereoDistanceMethod(method)
+                persist_candidate(
+                    lambda current: replace(
+                        current,
+                        vision=replace(
+                            current.vision,
+                            distance=replace(
+                                current.vision.distance,
+                                stereo=replace(
+                                    current.vision.distance.stereo,
+                                    method=selected,
+                                ),
+                            ),
+                        ),
+                    )
+                )
+
+            persist_stereo_distance_method = persist_and_apply_stereo_distance_method
+
         return ui_runner(
             mediator=ui.mediator,
             camera_bindings=ui.camera_bindings,
@@ -622,6 +643,11 @@ def run_loaded_application(
             backlash_max_test_angle_deg=getattr(
                 ui, "backlash_max_test_angle_deg", None
             ),
+            stereo_distance_method=inputs.config.vision.distance.stereo.method.value,
+            persist_stereo_distance_method=locals().get(
+                "persist_stereo_distance_method", None
+            ),
+            stereo_point_probe=getattr(ui, "stereo_point_probe", None),
             persist_tracking_visualization=persist_tracking_visualization,
             show_diagnostic_clock=show_diagnostic_clock,
             argv=qt_argv,

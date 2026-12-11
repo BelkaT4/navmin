@@ -46,6 +46,7 @@ from .models import (
     RtspSourceConfig,
     SerialConfig,
     StereoDistanceConfig,
+    StereoDistanceMethod,
     Stm32Config,
     TrackingControlConfig,
     TrackingVisualizationConfig,
@@ -200,7 +201,7 @@ def _parse_camera_source(
             obj,
             path,
             required={"type", "bind-address", "port", "buffer-size"},
-            optional={"timestamp-mode"},
+            optional={"timestamp-mode", "frames-already-corrected"},
         )
         port = _int(obj["port"], f"{path}.port", minimum=1)
         if port > 65535:
@@ -215,6 +216,10 @@ def _parse_camera_source(
             port=port,
             buffer_size=_int(obj["buffer-size"], f"{path}.buffer-size", minimum=1),
             timestamp_mode=RtpJpegTimestampMode(timestamp_mode),
+            frames_already_corrected=_bool(
+                obj.get("frames-already-corrected", False),
+                f"{path}.frames-already-corrected",
+            ),
         )
 
     obj = _fields(
@@ -413,6 +418,7 @@ def _parse_vision(value: Any, *, allow_missing_profile: bool = False) -> VisionC
             "pair-timeout-ms",
             "calibration-file",
         },
+        optional={"method"},
     )
     distance = VisionDistanceConfig(
         source=DistanceSource(source),
@@ -444,6 +450,13 @@ def _parse_vision(value: Any, *, allow_missing_profile: bool = False) -> VisionC
             calibration_file=_nonempty_string(
                 stereo_obj["calibration-file"],
                 f"{path}.distance.stereo.calibration-file",
+            ),
+            method=StereoDistanceMethod(
+                _enum_string(
+                    stereo_obj.get("method", StereoDistanceMethod.SGBM.value),
+                    f"{path}.distance.stereo.method",
+                    {item.value for item in StereoDistanceMethod},
+                )
             ),
         ),
     )
@@ -1436,6 +1449,8 @@ def _camera_source_to_mapping(
         }
         if source.timestamp_mode is not RtpJpegTimestampMode.RECEIVE_TIME:
             result["timestamp-mode"] = source.timestamp_mode.value
+        if source.frames_already_corrected:
+            result["frames-already-corrected"] = True
         return result
     if isinstance(source, RtspSourceConfig):
         return {
@@ -1616,6 +1631,7 @@ def config_to_mapping(config: AppConfig) -> dict[str, Any]:
                     "calibration-file": (
                         config.vision.distance.stereo.calibration_file
                     ),
+                    "method": config.vision.distance.stereo.method.value,
                 },
             },
             "camera-stale-timeout-ms": config.vision.camera_stale_timeout_ms,

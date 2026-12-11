@@ -39,6 +39,7 @@ class StereoDistanceMethod(Enum):
     """Pure source/method used to derive an internal stereo estimate."""
 
     DISPARITY_MAP_ROI_MEDIAN = "disparity_map_roi_median"
+    DETECTOR_CENTERS = "detector_centers"
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +91,38 @@ class StereoPoint3D:
 
 StereoReprojectionOutcome = StereoPoint3D | StereoDistanceFailure
 StereoDistanceEstimateOutcome = StereoDistanceEstimate | StereoDistanceFailure
+
+
+def estimate_distance_from_detector_rois(
+    calibration: StereoCalibration,
+    left_roi: BBox,
+    right_roi: BBox | None,
+    *,
+    length_scale_to_m: float,
+) -> StereoDistanceEstimateOutcome:
+    """Triangulate a target from centers returned by both camera detectors."""
+    if right_roi is None:
+        return StereoDistanceFailure(StereoDistanceFailureReason.INVALID_DISPARITY)
+    left_x = left_roi.x + left_roi.width / 2.0
+    left_y = left_roi.y + left_roi.height / 2.0
+    right_x = right_roi.x + right_roi.width / 2.0
+    disparity = left_x - right_x
+    point = reproject_disparity_point(
+        calibration,
+        x_px=left_x,
+        y_px=left_y,
+        disparity_px=disparity,
+        length_scale_to_m=length_scale_to_m,
+    )
+    if isinstance(point, StereoDistanceFailure):
+        return point
+    return StereoDistanceEstimate(
+        distance_m=point.distance_m,
+        median_disparity_px=disparity,
+        valid_pixel_count=1,
+        valid_pixel_fraction=1.0,
+        method=StereoDistanceMethod.DETECTOR_CENTERS,
+    )
 
 
 def estimate_distance_from_stereo_pair(

@@ -7,7 +7,7 @@ After=network-online.target
 Type=simple
 User=pi2
 WorkingDirectory=/opt/navmin
-ExecStart=/usr/bin/python3 /opt/navmin/pi_camera_rtp_sender.py --host 192.168.137.1 --port 8890 --width 1296 --height 976 --fps 20 --rotation 180 --jpeg-encoder software --jpeg-quality 90 --stereo-calibration /opt/navmin/stereo.json --camera-role stereo-right
+ExecStart=/usr/bin/python3 /opt/navmin/pi_camera_rtp_sender.py --host 192.168.137.1 --port 8890 --width 1296 --height 976 --fps 20 --rotation 180 --jpeg-encoder hardware --jpeg-quality 90
 Restart=always
 RestartSec=2
 

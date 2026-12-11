@@ -44,6 +44,7 @@ class RtpJpegSourceConfig:
     port: int
     buffer_size: int
     timestamp_mode: RtpJpegTimestampMode = RtpJpegTimestampMode.RECEIVE_TIME
+    frames_already_corrected: bool = False
 
 
 @dataclass(frozen=True)
@@ -80,12 +81,18 @@ class CamerasConfig:
     stereo_right: CameraConfig
 
 
+class StereoDistanceMethod(Enum):
+    SGBM = "sgbm"
+    DETECTOR = "detector"
+
+
 @dataclass(frozen=True)
 class StereoDistanceConfig:
     stereo_enabled: bool
     right_frame_buffer_size: int
     pair_timeout_ms: int
     calibration_file: str
+    method: StereoDistanceMethod = StereoDistanceMethod.SGBM
 
 
 @dataclass(frozen=True)
@@ -574,6 +581,7 @@ __all__ = [
     "RtspSourceConfig",
     "SerialConfig",
     "StereoDistanceConfig",
+    "StereoDistanceMethod",
     "Stm32Config",
     "TrackingControlConfig",
     "TrackingVisualizationConfig",

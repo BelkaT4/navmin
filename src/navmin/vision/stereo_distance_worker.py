@@ -10,6 +10,7 @@ from threading import Condition, Lock, Thread
 from time import monotonic_ns
 
 from navmin.calibration import StereoCalibration
+from navmin.config.models import StereoDistanceMethod
 from navmin.concurrency import InvalidatableLatest
 from navmin.contracts import TargetRef
 
@@ -21,6 +22,7 @@ from .stereo_distance import (
     StereoDistanceFailureReason,
     StereoSgbmSettings,
     estimate_distance_from_stereo_pair,
+    estimate_distance_from_detector_rois,
 )
 from .stereo_pairing import StereoFramePair
 from .stereo_target_join import StereoPairingKind, StereoTargetObservation
@@ -92,6 +94,7 @@ class StereoDistanceWorkerDiagnostics:
     latest_failure_class: StereoDistanceFailureClass | None
     compute_duration: BoundedTimingSnapshot
     latest_success: StereoDistanceSuccessDiagnostics | None
+    method: StereoDistanceMethod = StereoDistanceMethod.SGBM
 
 
 class StereoDistanceWorker:
@@ -109,6 +112,7 @@ class StereoDistanceWorker:
         settings: StereoSgbmSettings | None = None,
         min_valid_pixel_count: int = _DEFAULT_MIN_VALID_PIXEL_COUNT,
         compute: StereoDistanceCompute | None = None,
+        method: StereoDistanceMethod = StereoDistanceMethod.SGBM,
         clock_ns: Callable[[], int] = monotonic_ns,
     ) -> None:
         if not isinstance(calibration, StereoCalibration):
@@ -124,9 +128,12 @@ class StereoDistanceWorker:
             raise TypeError("settings must be StereoSgbmSettings")
         if not callable(clock_ns):
             raise TypeError("clock_ns must be callable")
+        if not isinstance(method, StereoDistanceMethod):
+            raise TypeError("method must be StereoDistanceMethod")
 
         self._calibration = calibration
         self._settings = selected_settings
+        self._method = method
         self._min_valid_pixel_count = min_valid_pixel_count
         self._compute = compute or self._compute_default
         self._clock_ns = clock_ns
@@ -181,6 +188,7 @@ class StereoDistanceWorker:
                 latest_failure_class=self._latest_failure_class,
                 compute_duration=self._compute_duration.snapshot(),
                 latest_success=self._latest_success,
+                method=self._method,
             )
 
     def start(self) -> None:
@@ -208,6 +216,42 @@ class StereoDistanceWorker:
             self._pending = observation
             self._condition.notify()
             return True
+
+    def diagnose_point(
+        self,
+        *,
+        x_left_px: float,
+        y_left_px: float,
+        x_right_px: float,
+    ) -> StereoDistanceEstimateOutcome:
+        """Synchronously triangulate a clicked left/right diagnostic point."""
+        from .stereo_distance import reproject_disparity_point
+
+        disparity = float(x_left_px) - float(x_right_px)
+        point = reproject_disparity_point(
+            self._calibration,
+            x_px=float(x_left_px),
+            y_px=float(y_left_px),
+            disparity_px=disparity,
+            length_scale_to_m=self._calibration.length_scale_to_m,
+        )
+        if isinstance(point, StereoDistanceFailure):
+            LOGGER.info(
+                "STEREO_POINT_FAIL x_left=%.2f y_left=%.2f x_right=%.2f disparity=%.2f reason=%s",
+                x_left_px, y_left_px, x_right_px, disparity, point.reason.value,
+            )
+            return point
+        LOGGER.info(
+            "STEREO_POINT x_left=%.2f y_left=%.2f x_right=%.2f disparity=%.2f distance_m=%.3f",
+            x_left_px, y_left_px, x_right_px, disparity, point.distance_m,
+        )
+        return StereoDistanceEstimate(
+            distance_m=point.distance_m,
+            median_disparity_px=disparity,
+            valid_pixel_count=1,
+            valid_pixel_fraction=1.0,
+            method=StereoDistanceMethod.DETECTOR_CENTERS,
+        )
 
     def request_stop(self) -> None:
         with self._condition:
@@ -268,6 +312,14 @@ class StereoDistanceWorker:
                 if isinstance(outcome, StereoDistanceFailure):
                     with self._condition:
                         self._record_expected_failure_locked(outcome, duration_ns)
+                    LOGGER.debug(
+                        "STEREO_DISTANCE_FAIL method=%s frame=%s pair=%s reason=%s duration_ms=%.2f",
+                        self._method.value,
+                        observation.pair.left.frame_id,
+                        observation.pairing_kind.value,
+                        outcome.reason.value,
+                        duration_ns / 1_000_000.0,
+                    )
                     continue
                 if not isinstance(outcome, StereoDistanceEstimate):
                     with self._condition:
@@ -277,6 +329,15 @@ class StereoDistanceWorker:
 
                 with self._condition:
                     self._record_success_locked(observation, outcome, duration_ns)
+                LOGGER.debug(
+                    "STEREO_DISTANCE method=%s frame=%s pair=%s distance_m=%.3f disparity_px=%.2f duration_ms=%.2f",
+                    self._method.value,
+                    observation.pair.left.frame_id,
+                    observation.pairing_kind.value,
+                    outcome.distance_m,
+                    outcome.median_disparity_px,
+                    duration_ns / 1_000_000.0,
+                )
 
                 candidate = StereoDistanceCandidate(
                     target=observation.target,
@@ -303,6 +364,13 @@ class StereoDistanceWorker:
         self,
         observation: StereoTargetObservation,
     ) -> StereoDistanceEstimateOutcome:
+        if self._method is StereoDistanceMethod.DETECTOR:
+            return estimate_distance_from_detector_rois(
+                self._calibration,
+                observation.roi,
+                observation.right_roi,
+                length_scale_to_m=self._calibration.length_scale_to_m,
+            )
         return estimate_distance_from_stereo_pair(
             observation.pair,
             self._calibration,

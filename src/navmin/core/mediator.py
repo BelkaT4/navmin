@@ -698,6 +698,8 @@ class Mediator:
         self._observe_camera_clock(result.frame)
         if camera is CameraRole.STEREO_LEFT and self._stereo_target_joiner is not None:
             self._stereo_target_joiner.offer_vision_result(result)
+        elif camera is CameraRole.STEREO_RIGHT and self._stereo_target_joiner is not None:
+            self._stereo_target_joiner.offer_right_vision_result(result)
         if camera is self._main_camera and self._selected_target is not None:
             self._update_tracking_from_result(result)
         return True
