@@ -85,6 +85,7 @@ def _camera(
     *,
     enabled: bool = True,
     processing_enabled: bool = False,
+    frames_already_corrected: bool = False,
 ) -> CameraConfig:
     return CameraConfig(
         enabled=enabled,
@@ -92,6 +93,7 @@ def _camera(
             bind_address="0.0.0.0",
             port=port,
             buffer_size=1,
+            frames_already_corrected=frames_already_corrected,
         ),
         processing_enabled=processing_enabled,
         vision_processor_class="Legacy14VisionProcessor",
@@ -311,13 +313,39 @@ def test_runtime_rtp_production_source_uses_precorrected_working_frame(monkeypat
 
     actual = application_module._runtime_camera_corrector(
         camera=CameraRole.STEREO_LEFT,
-        camera_config=_camera(8889),
+        camera_config=_camera(8889, frames_already_corrected=True),
         source_factory=create_camera_source,
         stereo_calibration=_stereo_calibration(),
     )
 
     assert actual is sentinel
     assert calls == [CameraRole.STEREO_LEFT]
+
+
+def test_runtime_raw_rtp_production_source_keeps_pc_side_correction(monkeypatch) -> None:
+    sentinel = object()
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        application_module,
+        "build_precorrected_working_frame_corrector",
+        lambda *_args, **_kwargs: pytest.fail("raw RTP must be remapped on the PC"),
+    )
+    monkeypatch.setattr(
+        application_module,
+        "stereo_left_corrector",
+        lambda _calibration: calls.append("raw") or sentinel,
+    )
+
+    actual = application_module._runtime_camera_corrector(
+        camera=CameraRole.STEREO_LEFT,
+        camera_config=_camera(8889, frames_already_corrected=False),
+        source_factory=create_camera_source,
+        stereo_calibration=_stereo_calibration(),
+    )
+
+    assert actual is sentinel
+    assert calls == ["raw"]
 
 
 def test_runtime_injected_rtp_source_keeps_pc_side_correction(monkeypatch) -> None:

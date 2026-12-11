@@ -1396,6 +1396,36 @@ def test_rtp_timestamp_mode_defaults_to_receive_time_for_schema_v9() -> None:
     )
 
 
+
+def test_rtp_corrected_frame_contract_defaults_false_and_round_trips_true() -> None:
+    default_config = parse_config(_valid_config())
+    default_source = default_config.vision.cameras.overview.source
+    assert not default_source.frames_already_corrected
+    assert (
+        "frames-already-corrected"
+        not in config_to_mapping(default_config)["vision"]["cameras"]["overview"]["source"]
+    )
+
+    data = _valid_config()
+    data["vision"]["cameras"]["overview"]["source"]["frames-already-corrected"] = True
+    config = parse_config(data)
+    mapped = config_to_mapping(config)
+
+    assert config.vision.cameras.overview.source.frames_already_corrected
+    assert mapped["vision"]["cameras"]["overview"]["source"]["frames-already-corrected"] is True
+    assert parse_config(mapped) == config
+
+
+def test_rtp_corrected_frame_contract_change_requires_camera_pipeline_restart() -> None:
+    old = parse_config(_valid_config())
+    data = _valid_config()
+    data["vision"]["cameras"]["overview"]["source"]["frames-already-corrected"] = True
+    new = parse_config(data)
+    path = "vision.cameras.overview.source.frames-already-corrected"
+
+    assert path in changed_config_paths(old, new)
+    assert config_apply_policy(path) is ConfigApplyPolicy.CAMERA_PIPELINE_RESTART
+
 def test_rtp_sensor_timestamp_mode_round_trips_explicitly() -> None:
     data = _valid_config()
     data["vision"]["cameras"]["overview"]["source"]["timestamp-mode"] = (

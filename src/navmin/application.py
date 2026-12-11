@@ -131,14 +131,15 @@ def _runtime_camera_corrector(
 ):
     """Select the working-frame boundary for one application camera.
 
-    The standard production RTP/JPEG source is the Raspberry contract: pixels are
-    already distortion-corrected (and stereo pixels are already rectified).  Test,
-    synthetic, playback, and other injected sources keep the established PC-side
-    OpenCV correction path.  RTSP also remains PC-corrected.
+    Production RTP/JPEG explicitly declares whether pixels were corrected by the
+    Raspberry sender. Corrected frames are validated without a second remap; raw
+    RTP/JPEG, RTSP, synthetic, playback, and injected sources keep the established
+    PC-side OpenCV correction path.
     """
     if (
         source_factory is create_camera_source
         and isinstance(camera_config.source, RtpJpegSourceConfig)
+        and camera_config.source.frames_already_corrected
     ):
         return build_precorrected_working_frame_corrector(
             camera,

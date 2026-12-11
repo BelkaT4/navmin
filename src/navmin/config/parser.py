@@ -200,7 +200,7 @@ def _parse_camera_source(
             obj,
             path,
             required={"type", "bind-address", "port", "buffer-size"},
-            optional={"timestamp-mode"},
+            optional={"timestamp-mode", "frames-already-corrected"},
         )
         port = _int(obj["port"], f"{path}.port", minimum=1)
         if port > 65535:
@@ -215,6 +215,10 @@ def _parse_camera_source(
             port=port,
             buffer_size=_int(obj["buffer-size"], f"{path}.buffer-size", minimum=1),
             timestamp_mode=RtpJpegTimestampMode(timestamp_mode),
+            frames_already_corrected=_bool(
+                obj.get("frames-already-corrected", False),
+                f"{path}.frames-already-corrected",
+            ),
         )
 
     obj = _fields(
@@ -1436,6 +1440,8 @@ def _camera_source_to_mapping(
         }
         if source.timestamp_mode is not RtpJpegTimestampMode.RECEIVE_TIME:
             result["timestamp-mode"] = source.timestamp_mode.value
+        if source.frames_already_corrected:
+            result["frames-already-corrected"] = True
         return result
     if isinstance(source, RtspSourceConfig):
         return {

@@ -40,6 +40,7 @@ def test_raspberry_camera_sender_defaults_match_live_camera_geometry() -> None:
     assert args.height == 976
     assert args.fps == 20
     assert args.rotation == 0
+    assert args.hardware_quality == "high"
 
 
 @pytest.mark.parametrize(
@@ -149,6 +150,21 @@ def test_raspberry_camera_sender_rejects_calibration_resolution_mismatch() -> No
         sender._load_rectify_maps(args)
 
 
+
+def test_raspberry_camera_sender_hardware_format_supports_preencode_rectification() -> None:
+    sender = _load_sender_module()
+
+    assert sender._hardware_stream_format(None) == "YUV420"
+    assert sender._hardware_stream_format((object(), object())) == "RGB888"
+
+
+def test_raspberry_camera_sender_hardware_path_rectifies_before_encoding() -> None:
+    source = SENDER_PATH.read_text(encoding="utf-8")
+
+    assert 'with MappedArray(request, "main") as mapped:' in source
+    assert "_rectify_frame_in_place(mapped.array, rectify_maps, scratch)" in source
+    assert "camera.pre_callback = rectify_before_encode" in source
+
 @pytest.mark.parametrize(
     ("service_name", "user", "port", "extra_args"),
     (
@@ -157,7 +173,7 @@ def test_raspberry_camera_sender_rejects_calibration_resolution_mismatch() -> No
             "pi",
             8888,
             (
-                "--rotation 0 --jpeg-encoder software --jpeg-quality 90 "
+                "--rotation 0 --jpeg-encoder hardware --hardware-quality high "
                 "--overview-calibration /opt/navmin/overview.json"
             ),
         ),
@@ -166,7 +182,7 @@ def test_raspberry_camera_sender_rejects_calibration_resolution_mismatch() -> No
             "pi1",
             8889,
             (
-                "--rotation 180 --jpeg-encoder software --jpeg-quality 90 "
+                "--rotation 180 --jpeg-encoder hardware --hardware-quality high "
                 "--stereo-calibration /opt/navmin/stereo.json --camera-role stereo-left"
             ),
         ),
@@ -175,7 +191,7 @@ def test_raspberry_camera_sender_rejects_calibration_resolution_mismatch() -> No
             "pi2",
             8890,
             (
-                "--rotation 180 --jpeg-encoder software --jpeg-quality 90 "
+                "--rotation 180 --jpeg-encoder hardware --hardware-quality high "
                 "--stereo-calibration /opt/navmin/stereo.json --camera-role stereo-right"
             ),
         ),
@@ -205,6 +221,7 @@ def test_production_raspberry_camera_config_uses_sensor_rtp_pts() -> None:
         source = cameras[name]["source"]
         assert source["type"] == "rtp-jpeg"
         assert source["timestamp-mode"] == "sensor-rtp-pts"
+        assert source["frames-already-corrected"] is True
 
 
 @pytest.mark.parametrize(

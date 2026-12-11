@@ -26,7 +26,18 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("auto", "hardware", "software"),
         default="auto",
     )
-    parser.add_argument("--jpeg-quality", type=int, default=85)
+    parser.add_argument(
+        "--hardware-quality",
+        choices=("very-low", "low", "medium", "high", "very-high"),
+        default="high",
+        help="Picamera2/V4L2 MJPEG quality preset for the hardware encoder",
+    )
+    parser.add_argument(
+        "--jpeg-quality",
+        type=int,
+        default=85,
+        help="JPEG quality used only by the software encoder fallback",
+    )
     parser.add_argument("--overview-calibration", type=Path)
     parser.add_argument("--stereo-calibration", type=Path)
     parser.add_argument("--camera-role", choices=("stereo-left", "stereo-right"))
@@ -107,6 +118,33 @@ def _load_rectify_maps(args: argparse.Namespace):
     )
 
 
+def _hardware_stream_format(rectify_maps) -> str:
+    """Use RGB when OpenCV must edit pixels before V4L2 MJPEG encoding."""
+    return "RGB888" if rectify_maps is not None else "YUV420"
+
+
+def _rectify_frame_in_place(image, rectify_maps, scratch) -> None:
+    """Remap one RGB/BGR camera buffer and copy the result back before encoding."""
+    import cv2
+
+    if image is None:
+        raise RuntimeError("Picamera2 mapped camera buffer is unavailable")
+    if image.shape != scratch.shape:
+        raise RuntimeError(
+            f"mapped camera buffer shape {image.shape!r} does not match "
+            f"expected {scratch.shape!r}"
+        )
+    cv2.remap(
+        image,
+        rectify_maps[0],
+        rectify_maps[1],
+        interpolation=cv2.INTER_LINEAR,
+        dst=scratch,
+        borderMode=cv2.BORDER_CONSTANT,
+    )
+    image[...] = scratch
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
 
@@ -115,13 +153,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     gi.require_version("Gst", "1.0")
     from gi.repository import Gst
     from libcamera import Transform, controls
-    from picamera2 import Picamera2
+    from picamera2 import MappedArray, Picamera2
     from picamera2.encoders import MJPEGEncoder, Quality
     from picamera2.outputs import Output
 
     rectify_maps = _load_rectify_maps(args)
     if rectify_maps is not None:
         import cv2
+        import numpy as np
 
     class SensorTimestampMJPEGEncoder(MJPEGEncoder):
         """Preserve sensor timestamps if the V4L2 JPEG driver drops buffer PTS."""
@@ -164,7 +203,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
     hardware_encoder = None
-    if args.jpeg_encoder != "software" and rectify_maps is None:
+    if args.jpeg_encoder != "software":
         try:
             hardware_encoder = SensorTimestampMJPEGEncoder()
         except RuntimeError:
@@ -226,17 +265,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             "high-quality": controls.draft.NoiseReductionModeEnum.HighQuality,
         }
         camera_controls["NoiseReductionMode"] = noise_modes[args.noise_reduction]
+
+    hardware_stream_format = (
+        _hardware_stream_format(rectify_maps)
+        if hardware_encoder is not None
+        else "RGB888"
+    )
     camera.configure(
         camera.create_video_configuration(
             main={
                 "size": (args.width, args.height),
-                "format": "YUV420" if hardware_encoder is not None else "RGB888",
+                "format": hardware_stream_format,
             },
             transform=transform,
             controls=camera_controls,
             buffer_count=4,
         )
     )
+
+    if hardware_encoder is not None and rectify_maps is not None:
+        scratch = np.empty((args.height, args.width, 3), dtype=np.uint8)
+
+        def rectify_before_encode(request) -> None:
+            with MappedArray(request, "main") as mapped:
+                _rectify_frame_in_place(mapped.array, rectify_maps, scratch)
+
+        # Picamera2 runs pre_callback before every video encoder. The mapped RGB888
+        # buffer is therefore corrected before the V4L2 MJPEG encoder consumes it.
+        camera.pre_callback = rectify_before_encode
+
     stop_requested = Event()
     camera_started = False
     recording_started = False
@@ -255,10 +312,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     first_sensor_timestamp: int | None = None
     try:
         if hardware_encoder is not None:
+            hardware_quality = {
+                "very-low": Quality.VERY_LOW,
+                "low": Quality.LOW,
+                "medium": Quality.MEDIUM,
+                "high": Quality.HIGH,
+                "very-high": Quality.VERY_HIGH,
+            }[args.hardware_quality]
             camera.start_recording(
                 hardware_encoder,
                 appsrc_output,
-                quality=Quality.HIGH,
+                quality=hardware_quality,
             )
             recording_started = True
         else:

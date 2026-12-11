@@ -44,6 +44,7 @@ class RtpJpegSourceConfig:
     port: int
     buffer_size: int
     timestamp_mode: RtpJpegTimestampMode = RtpJpegTimestampMode.RECEIVE_TIME
+    frames_already_corrected: bool = False
 
 
 @dataclass(frozen=True)
