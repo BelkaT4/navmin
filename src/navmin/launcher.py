@@ -7,6 +7,7 @@ import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING
 
 from navmin.calibration import (
@@ -24,7 +25,11 @@ from navmin.imu import ImuCalibration
 from navmin.logging_setup import session_file_logging
 from navmin.session_artifacts import SourceInputPaths
 from navmin.turret.worker import TransportFactory
+from navmin.vision.camera_source import create_camera_source
 from navmin.vision.camera_worker import SourceFactory
+from navmin.vision.gstreamer_source import GStreamerRtpJpegSource
+from navmin.vision.pi_camera_settings import PiCameraSettingsController
+from navmin.vision.pi_capture_clock import PiCaptureClock
 
 if TYPE_CHECKING:
     from navmin.application import ApplicationRuntime
@@ -414,6 +419,27 @@ def run_loaded_application(
         )
     persist_tracking_visualization = None
     persist_ui_config = None
+    pi_camera_settings_controller = None
+    config_persist_lock = Lock()
+    real_stereo_roles: set[CameraRole] = set()
+    if using_default_runtime_builder and inputs.source_paths is not None:
+        real_stereo_roles = {
+            role
+            for role, factory, worker in (
+                (CameraRole.STEREO_LEFT, stereo_left_source_factory, runtime.stereo_left_worker),
+                (CameraRole.STEREO_RIGHT, stereo_right_source_factory, runtime.stereo_right_worker),
+            )
+            if worker is not None and (factory is None or factory is create_camera_source)
+        }
+        for role in real_stereo_roles:
+            worker = (
+                runtime.stereo_left_worker
+                if role is CameraRole.STEREO_LEFT
+                else runtime.stereo_right_worker
+            )
+            worker.pipeline.pause_for_camera_settings()
+            if isinstance(worker.source, GStreamerRtpJpegSource):
+                worker.source.set_capture_clock(PiCaptureClock(role))
     runtime.start()
     try:
         ui = runtime.ui_dependencies
@@ -432,12 +458,13 @@ def run_loaded_application(
             config_path = inputs.source_paths.config
 
             def persist_candidate(transform):
-                config_manager = ConfigManager.load(config_path)
-                candidate = transform(config_manager.config)
-                config_manager.apply_runtime_update(
-                    config_to_mapping(candidate),
-                    persist=True,
-                )
+                with config_persist_lock:
+                    config_manager = ConfigManager.load(config_path)
+                    candidate = transform(config_manager.config)
+                    config_manager.apply_runtime_update(
+                        config_to_mapping(candidate),
+                        persist=True,
+                    )
 
             def persist_tracking_visualization(config):
                 persist_candidate(
@@ -538,6 +565,65 @@ def run_loaded_application(
             apply_vision_processor_selection = persist_and_apply_vision_processor
             apply_vision_processing_scope = persist_and_apply_vision_processing_scope
 
+        if real_stereo_roles:
+            def persist_pi_rectification(camera: CameraRole, corrected_on_pi: bool) -> None:
+                def transform(current: AppConfig) -> AppConfig:
+                    cameras = current.vision.cameras
+                    if camera is CameraRole.STEREO_LEFT:
+                        cameras = replace(
+                            cameras,
+                            stereo_left=replace(
+                                cameras.stereo_left,
+                                source=replace(
+                                    cameras.stereo_left.source,
+                                    frames_already_corrected=corrected_on_pi,
+                                ),
+                            ),
+                        )
+                    elif camera is CameraRole.STEREO_RIGHT:
+                        cameras = replace(
+                            cameras,
+                            stereo_right=replace(
+                                cameras.stereo_right,
+                                source=replace(
+                                    cameras.stereo_right.source,
+                                    frames_already_corrected=corrected_on_pi,
+                                ),
+                            ),
+                        )
+                    else:
+                        raise ValueError("only stereo cameras support Pi settings")
+                    return replace(current, vision=replace(current.vision, cameras=cameras))
+
+                persist_candidate(transform)
+
+            workers = {
+                role: (
+                    runtime.stereo_left_worker
+                    if role is CameraRole.STEREO_LEFT
+                    else runtime.stereo_right_worker
+                )
+                for role in real_stereo_roles
+            }
+            pi_camera_settings_controller = PiCameraSettingsController(
+                workers=workers,
+                calibration=inputs.stereo_calibration,
+                rectification={
+                    CameraRole.STEREO_LEFT: inputs.config.vision.cameras.stereo_left.source.frames_already_corrected,
+                    CameraRole.STEREO_RIGHT: inputs.config.vision.cameras.stereo_right.source.frames_already_corrected,
+                },
+                persist_rectification=persist_pi_rectification,
+            )
+            for role in real_stereo_roles:
+                try:
+                    pi_camera_settings_controller.synchronize(role)
+                except Exception as exc:  # noqa: BLE001 - keep the UI running with frames paused
+                    logging.getLogger(__name__).warning(
+                        "Pi camera settings unavailable camera=%s; frames paused: %s",
+                        role.value,
+                        exc,
+                    )
+
         return ui_runner(
             mediator=ui.mediator,
             camera_bindings=ui.camera_bindings,
@@ -587,6 +673,12 @@ def run_loaded_application(
             set_focus_feedback_mode=getattr(ui, "set_focus_feedback_mode", None),
             vision_processor_selections=ui.vision_processor_selections,
             apply_vision_processor_selection=apply_vision_processor_selection,
+            apply_temporary_vision_processor_selection=getattr(
+                runtime, "apply_vision_processor_selection", None
+            ),
+            apply_temporary_vision_processing_scope=getattr(
+                runtime, "apply_vision_processing_scope", None
+            ),
             recording_runtime=getattr(ui, "recording_runtime", None),
             start_recording=getattr(ui, "start_recording", None),
             motion_calibration_runtime=getattr(
@@ -625,6 +717,11 @@ def run_loaded_application(
             persist_tracking_visualization=persist_tracking_visualization,
             show_diagnostic_clock=show_diagnostic_clock,
             argv=qt_argv,
+            **(
+                {"pi_camera_settings_controller": pi_camera_settings_controller}
+                if pi_camera_settings_controller is not None
+                else {}
+            ),
         )
     finally:
         runtime.shutdown()

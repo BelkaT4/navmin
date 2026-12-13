@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
 from threading import Lock
 from time import monotonic_ns
 
@@ -19,9 +20,14 @@ from navmin.vision.stereo_pairing import StereoPairContractError
 DEFAULT_TIMESTAMP_PAIR_MAX_SKEW_MS = 30
 
 
+class StereoPairTimeBasis(Enum):
+    RECEIVE = "receive"
+    CAPTURE_START = "capture-start"
+
+
 @dataclass(frozen=True, slots=True)
 class TimestampStereoPairIdentity:
-    """Identity based on two host receive timestamps, never a capture ID."""
+    """Identity based on two camera frames and a measured temporal skew."""
 
     left_generation: int
     right_generation: int
@@ -30,6 +36,7 @@ class TimestampStereoPairIdentity:
     left_receive_timestamp_ns: int
     right_receive_timestamp_ns: int
     timestamp_skew_ns: int  # Absolute, nonnegative skew.
+    time_basis: StereoPairTimeBasis = StereoPairTimeBasis.RECEIVE
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +50,15 @@ class TimestampStereoFramePair:
             raise StereoPairContractError("left frame must belong to Stereo Left")
         if self.right.camera is not CameraRole.STEREO_RIGHT:
             raise StereoPairContractError("right frame must belong to Stereo Right")
+        basis = self.identity.time_basis
+        if basis is StereoPairTimeBasis.CAPTURE_START:
+            left_time = self.left.capture_started_pc_ns
+            right_time = self.right.capture_started_pc_ns
+            if left_time is None or right_time is None:
+                raise StereoPairContractError("capture-start pair requires synchronized sensor timestamps")
+        else:
+            left_time = self.left.receive_timestamp_ns
+            right_time = self.right.receive_timestamp_ns
         expected = TimestampStereoPairIdentity(
             self.left.generation,
             self.right.generation,
@@ -50,7 +66,8 @@ class TimestampStereoFramePair:
             self.right.frame_id,
             self.left.receive_timestamp_ns,
             self.right.receive_timestamp_ns,
-            abs(self.left.receive_timestamp_ns - self.right.receive_timestamp_ns),
+            abs(left_time - right_time),
+            basis,
         )
         if self.identity != expected:
             raise StereoPairContractError("timestamp pair identity does not match frames")
@@ -99,6 +116,9 @@ class TimestampStereoPairer:
         right_frame_buffer_size: int,
         pair_timeout_ms: int,
         max_timestamp_skew_ms: int = DEFAULT_TIMESTAMP_PAIR_MAX_SKEW_MS,
+        capture_start_max_skew_ms: int = 8,
+        time_basis: StereoPairTimeBasis = StereoPairTimeBasis.RECEIVE,
+        max_capture_uncertainty_ns: int = 5_000_000,
         clock_ns: Callable[[], int] = monotonic_ns,
         diagnostic_window_size: int = STEREO_DIAGNOSTIC_WINDOW_SIZE,
     ) -> None:
@@ -108,9 +128,21 @@ class TimestampStereoPairer:
             raise ValueError("pair_timeout_ms must be >= 1")
         if max_timestamp_skew_ms < 0:
             raise ValueError("max_timestamp_skew_ms must be >= 0")
+        if capture_start_max_skew_ms < 0:
+            raise ValueError("capture_start_max_skew_ms must be >= 0")
+        if not isinstance(time_basis, StereoPairTimeBasis):
+            raise TypeError("time_basis must be StereoPairTimeBasis")
         self._capacity = right_frame_buffer_size
         self._timeout_ns = pair_timeout_ms * 1_000_000
-        self._max_skew_ns = max_timestamp_skew_ms * 1_000_000
+        self._receive_max_skew_ns = max_timestamp_skew_ms * 1_000_000
+        self._capture_max_skew_ns = capture_start_max_skew_ms * 1_000_000
+        self._max_skew_ns = (
+            self._capture_max_skew_ns
+            if time_basis is StereoPairTimeBasis.CAPTURE_START
+            else self._receive_max_skew_ns
+        )
+        self._time_basis = time_basis
+        self._max_capture_uncertainty_ns = max_capture_uncertainty_ns
         self._clock_ns = clock_ns
         self._lock = Lock()
         self._left_generation: int | None = None
@@ -201,9 +233,25 @@ class TimestampStereoPairer:
             self._generation_resets += 1
             self._clear_locked()
 
+    def set_time_basis(self, basis: StereoPairTimeBasis) -> None:
+        if not isinstance(basis, StereoPairTimeBasis):
+            raise TypeError("basis must be StereoPairTimeBasis")
+        with self._lock:
+            if self._time_basis is basis:
+                return
+            self._time_basis = basis
+            self._max_skew_ns = (
+                self._capture_max_skew_ns
+                if basis is StereoPairTimeBasis.CAPTURE_START
+                else self._receive_max_skew_ns
+            )
+            self._clear_locked()
+
     def offer_frame(self, frame: FramePacket) -> TimestampStereoFramePair | None:
         if frame.camera not in (CameraRole.STEREO_LEFT, CameraRole.STEREO_RIGHT):
             raise StereoPairContractError("stereo pairer accepts only stereo cameras")
+        if self._pair_timestamp_ns(frame) is None:
+            return None
         now = self._clock_ns()
         with self._lock:
             if frame.camera is CameraRole.STEREO_LEFT:
@@ -248,10 +296,8 @@ class TimestampStereoPairer:
             self._last_right_frame_id = frame.frame_id
             if self._pending_left is not None:
                 left = self._pending_left.frame
-                skew_ns = abs(
-                    left.receive_timestamp_ns - frame.receive_timestamp_ns
-                )
-                if skew_ns <= self._max_skew_ns:
+                skew_ns = abs(self._pair_timestamp_ns(left) - self._pair_timestamp_ns(frame))
+                if self._within_skew(left, frame, skew_ns):
                     self._pending_left = None
                     return self._publish_locked(left, frame)
                 self._skew_rejected_candidates += 1
@@ -272,27 +318,28 @@ class TimestampStereoPairer:
             self._clear_locked()
 
     def _prune_right_older_than_left_locked(self, left: FramePacket) -> None:
-        oldest_useful_timestamp_ns = left.receive_timestamp_ns - self._max_skew_ns
+        oldest_useful_timestamp_ns = self._pair_timestamp_ns(left) - self._max_skew_ns
         previous_size = len(self._right_buffer)
         self._right_buffer = deque(
             item
             for item in self._right_buffer
-            if item.frame.receive_timestamp_ns >= oldest_useful_timestamp_ns
+            if self._pair_timestamp_ns(item.frame) >= oldest_useful_timestamp_ns
         )
         self._right_frames_pruned_too_old += previous_size - len(self._right_buffer)
 
     def _nearest_right_index(self, left: FramePacket) -> int | None:
         candidates = [
             (
-                abs(item.frame.receive_timestamp_ns - left.receive_timestamp_ns),
-                item.frame.receive_timestamp_ns,
+                abs(self._pair_timestamp_ns(item.frame) - self._pair_timestamp_ns(left)),
+                self._pair_timestamp_ns(item.frame),
                 item.frame.frame_id,
                 index,
             )
             for index, item in enumerate(self._right_buffer)
         ]
         eligible = [
-            candidate for candidate in candidates if candidate[0] <= self._max_skew_ns
+            candidate for candidate in candidates
+            if self._within_skew(left, self._right_buffer[candidate[3]].frame, candidate[0])
         ]
         self._skew_rejected_candidates += len(candidates) - len(eligible)
         return min(eligible)[3] if eligible else None
@@ -310,7 +357,8 @@ class TimestampStereoPairer:
                 right.frame_id,
                 left.receive_timestamp_ns,
                 right.receive_timestamp_ns,
-                abs(left.receive_timestamp_ns - right.receive_timestamp_ns),
+                abs(self._pair_timestamp_ns(left) - self._pair_timestamp_ns(right)),
+                self._time_basis,
             ),
             left,
             right,
@@ -318,6 +366,28 @@ class TimestampStereoPairer:
         self._timestamp_pairs_emitted += 1
         self._skew_stats.add(self._latest_pair.identity.timestamp_skew_ns)
         return self._latest_pair
+
+    def _pair_timestamp_ns(self, frame: FramePacket) -> int | None:
+        if self._time_basis is StereoPairTimeBasis.RECEIVE:
+            return frame.receive_timestamp_ns
+        uncertainty = frame.capture_time_uncertainty_ns
+        if (
+            frame.capture_started_pc_ns is None
+            or uncertainty is None
+            or uncertainty > self._max_capture_uncertainty_ns
+        ):
+            return None
+        return frame.capture_started_pc_ns
+
+    def _within_skew(self, left: FramePacket, right: FramePacket, measured_ns: int) -> bool:
+        if self._time_basis is StereoPairTimeBasis.RECEIVE:
+            return measured_ns <= self._max_skew_ns
+        return (
+            measured_ns
+            + left.capture_time_uncertainty_ns
+            + right.capture_time_uncertainty_ns
+            <= self._max_skew_ns
+        )
 
     def _expire_locked(self, now: int) -> None:
         if (
@@ -344,6 +414,7 @@ class TimestampStereoPairer:
 
 __all__ = [
     "DEFAULT_TIMESTAMP_PAIR_MAX_SKEW_MS",
+    "StereoPairTimeBasis",
     "TimestampStereoFramePair",
     "TimestampStereoPairIdentity",
     "TimestampStereoPairer",

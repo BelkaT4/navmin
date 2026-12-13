@@ -14,11 +14,16 @@ from navmin.contracts import (
     CameraSessionStarted,
     FramePacket,
     TargetRef,
+    TrackedObject,
     VisionResult,
 )
 
 from .stereo_pairing import StereoFramePair, StereoPairer
-from .stereo_timestamp_pairing import TimestampStereoFramePair, TimestampStereoPairer
+from .stereo_timestamp_pairing import (
+    StereoPairTimeBasis,
+    TimestampStereoFramePair,
+    TimestampStereoPairer,
+)
 
 
 class StereoPairingKind(Enum):
@@ -26,6 +31,7 @@ class StereoPairingKind(Enum):
 
     EXACT = "exact"
     TIMESTAMP = "timestamp"
+    CAPTURE_DUAL = "capture-dual"
 
 
 type StereoTargetPair = StereoFramePair | TimestampStereoFramePair
@@ -45,7 +51,11 @@ class StereoTargetObservation:
         expected = (
             StereoPairingKind.EXACT
             if isinstance(self.pair, StereoFramePair)
-            else StereoPairingKind.TIMESTAMP
+            else (
+                StereoPairingKind.CAPTURE_DUAL
+                if self.pair.identity.time_basis is StereoPairTimeBasis.CAPTURE_START
+                else StereoPairingKind.TIMESTAMP
+            )
             if isinstance(self.pair, TimestampStereoFramePair)
             else None
         )
@@ -99,6 +109,8 @@ class StereoTargetJoiner:
         self._observation_sink = observation_sink
         self._pending_pair: StereoTargetPair | None = None
         self._pending_result: VisionResult | None = None
+        self._pending_right_result: VisionResult | None = None
+        self._require_right_result = False
         self.observations: InvalidatableLatest[StereoTargetObservation] = (
             InvalidatableLatest()
         )
@@ -195,6 +207,15 @@ class StereoTargetJoiner:
             self._clear_inputs_locked()
             self.observations.invalidate()
 
+    def set_dual_detector_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            if self._require_right_result == bool(enabled):
+                return
+            self._require_right_result = bool(enabled)
+            self._count_pending_discards_locked()
+            self._clear_inputs_locked()
+            self.observations.invalidate()
+
     def offer_pair(self, pair: StereoTargetPair) -> StereoTargetObservation | None:
         """Offer one stereo pair; old pending pair is replaced latest-wins."""
         if not isinstance(pair, (StereoFramePair, TimestampStereoFramePair)):
@@ -228,9 +249,16 @@ class StereoTargetJoiner:
         if not isinstance(result, VisionResult):
             raise TypeError("result must be VisionResult")
         frame = result.frame
-        if frame.camera is not CameraRole.STEREO_LEFT:
+        if frame.camera is CameraRole.STEREO_RIGHT:
             with self._lock:
                 self._vision_results_received += 1
+                if not self._require_right_result or self._target is None:
+                    return None
+                self._pending_right_result = result
+                observation = self._try_join_locked()
+            self._notify_observation(observation)
+            return observation
+        if frame.camera is not CameraRole.STEREO_LEFT:
             return None
         with self._lock:
             self._vision_results_received += 1
@@ -270,6 +298,20 @@ class StereoTargetJoiner:
         if pair is None or result is None or target is None:
             return None
 
+        right_result = self._pending_right_result
+        if self._require_right_result:
+            if (
+                not isinstance(pair, TimestampStereoFramePair)
+                or pair.identity.time_basis is not StereoPairTimeBasis.CAPTURE_START
+                or right_result is None
+            ):
+                return None
+            if (
+                right_result.frame.generation != pair.right.generation
+                or right_result.frame.frame_id != pair.right.frame_id
+            ):
+                return None
+
         left = pair.left
         frame = result.frame
         if frame.generation != left.generation:
@@ -300,6 +342,11 @@ class StereoTargetJoiner:
             self._rejected_target_not_tracked += 1
             self.observations.invalidate()
             return None
+        if self._require_right_result and self._matching_right_object(
+            tracked.bbox, right_result.tracked_objects, pair.left.image.shape[1]
+        ) is None:
+            self.observations.invalidate()
+            return None
 
         observation = StereoTargetObservation(
             target=target,
@@ -309,12 +356,36 @@ class StereoTargetJoiner:
             pairing_kind=(
                 StereoPairingKind.EXACT
                 if isinstance(pair, StereoFramePair)
+                else StereoPairingKind.CAPTURE_DUAL
+                if pair.identity.time_basis is StereoPairTimeBasis.CAPTURE_START
                 else StereoPairingKind.TIMESTAMP
             ),
         )
         self.observations.publish(observation)
         self._target_observations_emitted += 1
         return observation
+
+    @staticmethod
+    def _matching_right_object(
+        left: BBox, candidates: tuple[TrackedObject, ...], image_width: int
+    ) -> TrackedObject | None:
+        left_x = left.x + left.width / 2
+        left_y = left.y + left.height / 2
+        eligible = []
+        for item in candidates:
+            right = item.bbox
+            right_x = right.x + right.width / 2
+            right_y = right.y + right.height / 2
+            disparity = left_x - right_x
+            vertical_error = abs(left_y - right_y)
+            ratio = right.width / max(1, left.width)
+            if (
+                0 < disparity <= 0.6 * image_width
+                and vertical_error <= max(12, 0.15 * max(left.height, right.height))
+                and 0.5 <= ratio <= 2.0
+            ):
+                eligible.append((vertical_error + disparity * 0.01, item))
+        return min(eligible, key=lambda match: match[0])[1] if eligible else None
 
     def _discard_older_frame_locked(self, pair_frame_id: int, result_frame_id: int) -> None:
         if pair_frame_id < result_frame_id:
@@ -338,6 +409,7 @@ class StereoTargetJoiner:
     def _clear_inputs_locked(self) -> None:
         self._pending_pair = None
         self._pending_result = None
+        self._pending_right_result = None
 
     def _count_pending_discards_locked(self) -> None:
         if self._pending_pair is not None:
@@ -400,9 +472,15 @@ class StereoPairingTargetJoinSink:
                         if self._timestamp_pairer is not None:
                             self._timestamp_pairer.start_generation(camera, generation)
                 self._last_kind = kind
+                if self._timestamp_pairer is not None:
+                    self._timestamp_pairer.set_time_basis(
+                        StereoPairTimeBasis.CAPTURE_START
+                        if kind is StereoPairingKind.CAPTURE_DUAL
+                        else StereoPairTimeBasis.RECEIVE
+                    )
             if kind is StereoPairingKind.EXACT:
                 pair = self._pairer.offer_frame(frame)
-            elif kind is StereoPairingKind.TIMESTAMP and self._timestamp_pairer is not None:
+            elif kind in (StereoPairingKind.TIMESTAMP, StereoPairingKind.CAPTURE_DUAL) and self._timestamp_pairer is not None:
                 pair = self._timestamp_pairer.offer_frame(frame)
             else:
                 return

@@ -306,6 +306,8 @@ class DecodedFrame:
     receive_timestamp_ns: int | None = None
     transport_timestamp_ns: int | None = None
     source_timestamp: FrameSourceTimestamp | None = None
+    capture_started_pc_ns: int | None = None
+    capture_time_uncertainty_ns: int | None = None
 
 
 class DecodedFrameSource(Protocol):
@@ -385,6 +387,8 @@ class _PendingFrame:
     capture_id: int | None
     receive_timestamp_ns: int
     source_timestamp: FrameSourceTimestamp
+    capture_started_pc_ns: int | None = None
+    capture_time_uncertainty_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -457,6 +461,8 @@ class VisionPipeline:
         self._generation = 0
         self._frame_id = 0
         self._state_lock = Lock()
+        self._settings_lock = Lock()
+        self._settings_paused = False
         self._diagnostic_frames_received = 0
         self._diagnostic_first_frame_timestamp_ns: int | None = None
         self._diagnostic_latest_frame_timestamp_ns: int | None = None
@@ -516,6 +522,27 @@ class VisionPipeline:
 
     def set_processing_enabled(self, enabled: bool) -> None:
         self._processing_enabled = bool(enabled)
+
+    def pause_for_camera_settings(self) -> None:
+        """Drain in-flight processing before the Pi changes pixel geometry."""
+        with self._settings_lock:
+            self._settings_paused = True
+            self.latest_result.invalidate()
+            self.latest_tracking_diagnostics.invalidate()
+            self.latest_acquisition_candidates.invalidate()
+
+    def resume_after_camera_settings(self, corrector: _FrameCorrector) -> None:
+        """Install the matching corrector and begin a fresh camera generation."""
+        with self._settings_lock:
+            self._corrector = corrector
+            self.start()
+            self._settings_paused = False
+
+    def cancel_camera_settings(self) -> None:
+        """Resume the previous mapping if the Pi confirms no change was made."""
+        with self._settings_lock:
+            self.start()
+            self._settings_paused = False
 
     def start(self) -> CameraSessionStarted:
         with self._state_lock:
@@ -720,6 +747,8 @@ class VisionPipeline:
         capture_id: int | None = None,
         receive_timestamp_ns: int | None = None,
         source_timestamp: FrameSourceTimestamp | None = None,
+        capture_started_pc_ns: int | None = None,
+        capture_time_uncertainty_ns: int | None = None,
     ) -> None:
         with self._state_lock:
             generation = self._generation
@@ -774,6 +803,8 @@ class VisionPipeline:
                 capture_id=capture_id,
                 receive_timestamp_ns=received_ns,
                 source_timestamp=normalized_source_timestamp,
+                capture_started_pc_ns=capture_started_pc_ns,
+                capture_time_uncertainty_ns=capture_time_uncertainty_ns,
             )
         )
 
@@ -786,10 +817,18 @@ class VisionPipeline:
             capture_id=decoded.capture_id,
             receive_timestamp_ns=decoded.receive_timestamp_ns,
             source_timestamp=decoded.source_timestamp,
+            capture_started_pc_ns=decoded.capture_started_pc_ns,
+            capture_time_uncertainty_ns=decoded.capture_time_uncertainty_ns,
         )
         return True
 
     def process_latest(self) -> VisionResult | None:
+        with self._settings_lock:
+            if self._settings_paused:
+                return None
+            return self._process_latest_unlocked()
+
+    def _process_latest_unlocked(self) -> VisionResult | None:
         snapshot = self._pending.snapshot()
         if snapshot.value is None or snapshot.revision <= self._last_processed_revision:
             return None
@@ -863,6 +902,8 @@ class VisionPipeline:
                 receive_timestamp_ns=pending.receive_timestamp_ns,
                 image=image,
                 source_timestamp=pending.source_timestamp,
+                capture_started_pc_ns=pending.capture_started_pc_ns,
+                capture_time_uncertainty_ns=pending.capture_time_uncertainty_ns,
             )
             if self._corrected_frame_sink is not None:
                 with self._state_lock:

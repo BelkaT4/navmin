@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 from collections import deque
@@ -46,14 +47,23 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("off", "fast", "high-quality"),
         default=None,
     )
+    parser.add_argument("--exposure-us", type=int)
+    parser.add_argument("--analogue-gain", type=float)
+    parser.add_argument("--awb-enabled", choices=("on", "off"), default="on")
+    parser.add_argument("--red-gain", type=float)
+    parser.add_argument("--blue-gain", type=float)
+    parser.add_argument("--brightness", type=float)
+    parser.add_argument("--contrast", type=float)
+    parser.add_argument("--saturation", type=float)
+    parser.add_argument("--sharpness", type=float)
     return parser
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    if bool(args.stereo_calibration) != bool(args.camera_role):
-        parser.error("--stereo-calibration and --camera-role must be used together")
+    if args.stereo_calibration is not None and args.camera_role is None:
+        parser.error("--stereo-calibration requires --camera-role")
     if args.overview_calibration is not None and (
         args.stereo_calibration is not None or args.camera_role is not None
     ):
@@ -64,7 +74,42 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("camera FPS must be positive")
     if not 1 <= args.jpeg_quality <= 100:
         parser.error("--jpeg-quality must be between 1 and 100")
+    if args.exposure_us is not None and not 30 <= args.exposure_us <= 1_000_000:
+        parser.error("--exposure-us must be in [30, 1000000]")
+    for name, low, high in (
+        ("analogue_gain", 1.0, 16.0),
+        ("red_gain", 0.0, 32.0),
+        ("blue_gain", 0.0, 32.0),
+        ("brightness", -1.0, 1.0),
+        ("contrast", 0.0, 32.0),
+        ("saturation", 0.0, 32.0),
+        ("sharpness", 0.0, 16.0),
+    ):
+        value = getattr(args, name)
+        if value is not None and not low <= value <= high:
+            parser.error(f"--{name.replace('_', '-')} must be in [{low}, {high}]")
+    if (args.red_gain is None) != (args.blue_gain is None):
+        parser.error("--red-gain and --blue-gain must be used together")
+    if (args.exposure_us is None) != (args.analogue_gain is None):
+        parser.error("--exposure-us and --analogue-gain must be used together")
+    if args.red_gain is not None and args.awb_enabled == "on":
+        parser.error("manual colour gains require --awb-enabled off")
     return args
+
+
+def _sensor_origin_path(role: str | None) -> Path | None:
+    return None if role is None else Path(f"/tmp/navmin-{role}-sensor-origin.json")
+
+
+def _write_sensor_origin(path: Path | None, sensor_timestamp_ns: int) -> None:
+    if path is None:
+        return
+    temporary = path.with_suffix(f".{os.getpid()}.tmp")
+    temporary.write_text(
+        json.dumps({"pid": os.getpid(), "sensor_origin_ns": sensor_timestamp_ns}),
+        encoding="utf-8",
+    )
+    os.replace(temporary, path)
 
 
 def _load_rectify_maps(args: argparse.Namespace):
@@ -147,6 +192,9 @@ def _rectify_frame_in_place(image, rectify_maps, scratch) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
+    sensor_origin_path = _sensor_origin_path(args.camera_role)
+    if sensor_origin_path is not None:
+        sensor_origin_path.unlink(missing_ok=True)
 
     import gi
 
@@ -173,6 +221,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         def _timestamp(self, request) -> int:
             timestamp_us = super()._timestamp(request)
+            if timestamp_us == 0:
+                sensor_timestamp_ns = int(request.request.metadata[controls.SensorTimestamp])
+                _write_sensor_origin(sensor_origin_path, sensor_timestamp_ns // 1000 * 1000)
             with self._timestamp_lock:
                 self._sensor_timestamps.append(timestamp_us)
             return timestamp_us
@@ -248,7 +299,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     pipeline = Gst.parse_launch(
         "appsrc name=source is-live=true format=time do-timestamp=false "
         f"caps=image/jpeg,framerate={args.fps}/1 "
-        "! jpegparse ! rtpjpegpay pt=26 "
+        "! jpegparse ! rtpjpegpay pt=26 timestamp-offset=0 "
         f"! udpsink host={args.host} port={args.port} sync=false async=false"
     )
     source = pipeline.get_by_name("source")
@@ -258,6 +309,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     transform = Transform(hflip=args.rotation == 180, vflip=args.rotation == 180)
     camera = Picamera2()
     camera_controls = {"FrameRate": float(args.fps)}
+    if args.exposure_us is not None or args.analogue_gain is not None:
+        camera_controls["AeEnable"] = False
+    if args.exposure_us is not None:
+        camera_controls["ExposureTime"] = args.exposure_us
+    if args.analogue_gain is not None:
+        camera_controls["AnalogueGain"] = args.analogue_gain
+    camera_controls["AwbEnable"] = args.awb_enabled == "on"
+    if args.red_gain is not None:
+        camera_controls["AwbEnable"] = False
+        camera_controls["ColourGains"] = (args.red_gain, args.blue_gain)
+    for name, control in (
+        ("brightness", "Brightness"),
+        ("contrast", "Contrast"),
+        ("saturation", "Saturation"),
+        ("sharpness", "Sharpness"),
+    ):
+        value = getattr(args, name)
+        if value is not None:
+            camera_controls[control] = value
     if args.noise_reduction is not None:
         noise_modes = {
             "off": controls.draft.NoiseReductionModeEnum.Off,
@@ -365,6 +435,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             if first_sensor_timestamp is None:
                 first_sensor_timestamp = sensor_timestamp
+                _write_sensor_origin(sensor_origin_path, sensor_timestamp)
             buffer = Gst.Buffer.new_allocate(None, len(payload), None)
             buffer.fill(0, payload)
             buffer.pts = sensor_timestamp - first_sensor_timestamp
@@ -379,6 +450,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif camera_started:
             camera.stop()
         camera.close()
+        if sensor_origin_path is not None:
+            sensor_origin_path.unlink(missing_ok=True)
         source.emit("end-of-stream")
         pipeline.set_state(Gst.State.NULL)
     return 0

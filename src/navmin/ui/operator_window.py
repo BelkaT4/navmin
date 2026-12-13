@@ -44,7 +44,11 @@ from navmin.config.models import (
     Vt11UiConfig,
 )
 from navmin.contracts import CameraRole, CameraStatus, TurretControlMode, TurretState
-from navmin.core import AxisTrackingEstimate, TrackingEstimatorDiagnostics
+from navmin.core import (
+    AxisTrackingEstimate,
+    DistanceMeasurementMode,
+    TrackingEstimatorDiagnostics,
+)
 from navmin.vision.focus_feedback import (
     FocusFeedbackMode,
     FocusFeedbackState,
@@ -55,6 +59,8 @@ from navmin.vision.processor import (
     VisionProcessorSelection,
     vision_processor_profiles,
 )
+
+from .pi_camera_settings_page import PiCameraSettingsPage
 
 _CAMERA_NAMES = {
     CameraRole.OVERVIEW: "Обзорная",
@@ -152,6 +158,10 @@ class OperatorWindow(QWidget):
         on_show_motion_calibration: Callable[[], None] | None = None,
         on_show_video_latency_calibration: Callable[[], None] | None = None,
         on_show_backlash_calibration: Callable[[], None] | None = None,
+        pi_camera_settings_controller=None,
+        distance_mode: DistanceMeasurementMode = DistanceMeasurementMode.CONSTANT,
+        distance_mode_options: tuple[tuple[DistanceMeasurementMode, str], ...] = (),
+        on_distance_mode_changed: Callable[[DistanceMeasurementMode], None] | None = None,
     ) -> None:
         super().__init__(owner, Qt.WindowType.Tool)
         self._on_toggle_fullscreen = on_toggle_fullscreen
@@ -210,6 +220,9 @@ class OperatorWindow(QWidget):
         self._on_show_video_latency_calibration = on_show_video_latency_calibration
         self._on_show_backlash_calibration = on_show_backlash_calibration
         self._syncing_tracking_visualization = False
+        self._on_distance_mode_changed = on_distance_mode_changed
+        self._distance_mode_options = distance_mode_options
+        self._initial_distance_mode = distance_mode
 
         self.setWindowTitle("NavMin — настройки")
         self.setWindowModality(Qt.WindowModality.NonModal)
@@ -266,6 +279,17 @@ class OperatorWindow(QWidget):
         self._build_input_controls(operator_input_config)
         self._build_diagnostics_controls()
         self._build_action_controls()
+        self.pi_camera_settings_page = PiCameraSettingsPage(
+            pi_camera_settings_controller,
+            available_cameras=self._available_cameras.intersection(
+                {CameraRole.STEREO_LEFT, CameraRole.STEREO_RIGHT}
+            ).intersection(
+                pi_camera_settings_controller.available_cameras
+                if pi_camera_settings_controller is not None
+                else set()
+            ),
+            parent=self,
+        )
         self._build_layout()
 
         self.setMinimumSize(720, 560)
@@ -545,6 +569,33 @@ class OperatorWindow(QWidget):
             else ProcessingScope.MAIN_AND_PREVIEW
         )
         self._on_vision_processing_scope_changed(scope)
+
+    def show_runtime_detector_selection(
+        self, camera: CameraRole, selection: VisionProcessorSelection
+    ) -> None:
+        controls = self.detector_controls.get(camera)
+        if controls is None:
+            return
+        detector = controls["detector"]
+        profile = controls["profile"]
+        assert isinstance(detector, QComboBox)
+        assert isinstance(profile, QComboBox)
+        detector.blockSignals(True)
+        try:
+            index = detector.findData(selection.class_name)
+            if index >= 0:
+                detector.setCurrentIndex(index)
+        finally:
+            detector.blockSignals(False)
+        self._populate_profile_combo(profile, selection.class_name, selection.profile_name)
+
+    def show_runtime_processing_scope(self, scope: ProcessingScope) -> None:
+        checkbox = self.detector_main_camera_only_checkbox
+        checkbox.blockSignals(True)
+        try:
+            checkbox.setChecked(scope is ProcessingScope.MAIN_ONLY)
+        finally:
+            checkbox.blockSignals(False)
 
     @staticmethod
     def _populate_profile_combo(
@@ -859,6 +910,8 @@ class OperatorWindow(QWidget):
         self.navigation.addItems(
             [
                 "Камеры",
+                "Raspberry Pi",
+                "Стерео",
                 "Турель",
                 "Отслеживание",
                 "Калибровка",
@@ -869,6 +922,8 @@ class OperatorWindow(QWidget):
         self.pages = QStackedWidget()
         for page in (
             self._camera_page(),
+            self.pi_camera_settings_page,
+            self._stereo_page(),
             self._turret_page(),
             self._observation_page(),
             self._calibration_page(),
@@ -881,6 +936,46 @@ class OperatorWindow(QWidget):
         body.addWidget(self.navigation, 0)
         body.addWidget(self.pages, 1)
         root.addLayout(body, 1)
+
+    def _stereo_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.addWidget(QLabel("Режим измерения расстояния"))
+        self.stereo_distance_mode_combo = QComboBox()
+        for mode, label in self._distance_mode_options:
+            self.stereo_distance_mode_combo.addItem(label, mode)
+        self.stereo_distance_mode_combo.setEnabled(bool(self._distance_mode_options))
+        self.set_stereo_distance_mode(self._initial_distance_mode)
+        self.stereo_distance_mode_combo.currentIndexChanged.connect(
+            self._stereo_distance_mode_changed
+        )
+        layout.addWidget(self.stereo_distance_mode_combo)
+        note = QLabel(
+            "«Два детектора»: Legacy14 работает на обеих стереокамерах; "
+            "кадры сопоставляются по времени начала съёмки. "
+            "Для измерения расстояния нужны обе камеры и левая как основная."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        layout.addStretch(1)
+        return page
+
+    def set_stereo_distance_mode(self, mode: DistanceMeasurementMode) -> None:
+        if not hasattr(self, "stereo_distance_mode_combo"):
+            self._initial_distance_mode = mode
+            return
+        combo = self.stereo_distance_mode_combo
+        index = combo.findData(mode)
+        if index >= 0:
+            blocked = combo.blockSignals(True)
+            try:
+                combo.setCurrentIndex(index)
+            finally:
+                combo.blockSignals(blocked)
+
+    def _stereo_distance_mode_changed(self, index: int) -> None:
+        if index >= 0 and self._on_distance_mode_changed is not None:
+            self._on_distance_mode_changed(self.stereo_distance_mode_combo.itemData(index))
 
     @staticmethod
     def _scroll_page(content: QWidget) -> QScrollArea:
