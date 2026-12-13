@@ -115,6 +115,10 @@ class StereoDiagnosticsReporter:
         self._thread: Thread | None = None
         self._last_rate_time: float | None = None
         self._last_pair_count = 0
+        self._last_left_frames = 0
+        self._last_right_frames = 0
+        self._last_left_generation: int | None = None
+        self._last_right_generation: int | None = None
 
     def start(self) -> None:
         with self._state_lock:
@@ -155,15 +159,24 @@ class StereoDiagnosticsReporter:
 
     def emit_once(self) -> StereoRuntimeDiagnosticSnapshot:
         snapshot = self.diagnostics.snapshot()
-        pair_rate_hz = self._pair_rate(snapshot)
-        self._logger.info(_format_summary(snapshot, pair_rate_hz=pair_rate_hz))
+        pair_rate_hz, left_interval_fps, right_interval_fps = self._rates(snapshot)
+        self._logger.info(
+            _format_summary(
+                snapshot,
+                pair_rate_hz=pair_rate_hz,
+                left_interval_fps=left_interval_fps,
+                right_interval_fps=right_interval_fps,
+            )
+        )
         return snapshot
 
     def _run(self) -> None:
         while not self._stop_event.wait(self._interval_s):
             self.emit_once()
 
-    def _pair_rate(self, snapshot: StereoRuntimeDiagnosticSnapshot) -> float:
+    def _rates(
+        self, snapshot: StereoRuntimeDiagnosticSnapshot
+    ) -> tuple[float, float | None, float | None]:
         now = self._rate_clock()
         pair_count = (
             snapshot.exact_pairing.exact_pairs_emitted
@@ -172,17 +185,38 @@ class StereoDiagnosticsReporter:
         with self._state_lock:
             previous_time = self._last_rate_time
             previous_count = self._last_pair_count
+            previous_left = self._last_left_frames
+            previous_right = self._last_right_frames
+            previous_left_generation = self._last_left_generation
+            previous_right_generation = self._last_right_generation
             self._last_rate_time = now
             self._last_pair_count = pair_count
+            self._last_left_frames = snapshot.left_camera.frames_received
+            self._last_right_frames = snapshot.right_camera.frames_received
+            self._last_left_generation = snapshot.left_camera.generation
+            self._last_right_generation = snapshot.right_camera.generation
         if previous_time is None or now <= previous_time:
-            return 0.0
-        return max(0, pair_count - previous_count) / (now - previous_time)
+            return 0.0, None, None
+        elapsed = now - previous_time
+        left_fps = (
+            max(0, snapshot.left_camera.frames_received - previous_left) / elapsed
+            if snapshot.left_camera.generation == previous_left_generation
+            else None
+        )
+        right_fps = (
+            max(0, snapshot.right_camera.frames_received - previous_right) / elapsed
+            if snapshot.right_camera.generation == previous_right_generation
+            else None
+        )
+        return max(0, pair_count - previous_count) / elapsed, left_fps, right_fps
 
 
 def _format_summary(
     snapshot: StereoRuntimeDiagnosticSnapshot,
     *,
     pair_rate_hz: float,
+    left_interval_fps: float | None,
+    right_interval_fps: float | None,
 ) -> str:
     timestamp = snapshot.timestamp_pairing
     join = snapshot.target_join
@@ -192,16 +226,39 @@ def _format_summary(
         ("left_generation", snapshot.left_camera.generation),
         ("left_frames", snapshot.left_camera.frames_received),
         ("left_fps", snapshot.left_camera.received_fps),
+        ("left_interval_fps", left_interval_fps),
+        ("left_last_frame_age_ms", _ns_to_ms(
+            None if snapshot.left_camera.latest_frame_timestamp_ns is None
+            else max(0, snapshot.captured_monotonic_ns - snapshot.left_camera.latest_frame_timestamp_ns)
+        )),
         ("right_generation", snapshot.right_camera.generation),
         ("right_frames", snapshot.right_camera.frames_received),
         ("right_fps", snapshot.right_camera.received_fps),
+        ("right_interval_fps", right_interval_fps),
+        ("right_last_frame_age_ms", _ns_to_ms(
+            None if snapshot.right_camera.latest_frame_timestamp_ns is None
+            else max(0, snapshot.captured_monotonic_ns - snapshot.right_camera.latest_frame_timestamp_ns)
+        )),
+        ("left_capture_id_missing", snapshot.left_camera.capture_id_missing_count),
+        ("right_capture_id_missing", snapshot.right_camera.capture_id_missing_count),
         ("exact_pairs", snapshot.exact_pairing.exact_pairs_emitted),
         ("timestamp_pairs", timestamp.timestamp_pairs_emitted),
+        ("pair_left_seen", timestamp.left_frames_seen),
+        ("pair_right_seen", timestamp.right_frames_seen),
+        ("pair_left_superseded", timestamp.pending_left_superseded),
+        ("pair_expired", timestamp.pair_attempts_expired),
+        ("pair_skew_rejected", timestamp.skew_rejected_candidates),
+        ("pair_right_evicted", timestamp.right_frames_evicted_by_capacity),
         ("pair_rate_hz", pair_rate_hz),
         ("skew_p50_ms", _ns_to_ms(timestamp.skew.p50_ns)),
         ("skew_p95_ms", _ns_to_ms(timestamp.skew.p95_ns)),
         ("skew_max_ms", _ns_to_ms(timestamp.skew.maximum_ns)),
         ("join_ok", None if join is None else join.target_observations_emitted),
+        ("join_pair_superseded", None if join is None else join.pair_superseded_unmatched),
+        ("join_no_target", None if join is None else join.rejected_inactive_target),
+        ("join_untracked", None if join is None else join.rejected_target_not_tracked),
+        ("sgbm_submitted", None if worker is None else worker.jobs_submitted),
+        ("sgbm_pending_replaced", None if worker is None else worker.pending_replacements),
         ("sgbm_ok", None if worker is None else worker.computations_succeeded),
         ("sgbm_fail", None if worker is None else worker.computations_failed),
         (

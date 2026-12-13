@@ -119,6 +119,10 @@ def test_periodic_summary_is_one_aggregated_machine_readable_line(
     messages = [message for message in caplog.messages if message.startswith("STEREO_DIAG")]
     assert len(messages) == 2
     assert "left_fps=20.000" in messages[1]
+    assert "left_interval_fps=0.000" in messages[1]
+    assert "right_interval_fps=0.000" in messages[1]
+    assert "pair_expired=2" in messages[1]
+    assert "pair_skew_rejected=6" in messages[1]
     assert "timestamp_pairs=9" in messages[1]
     assert "pair_rate_hz=1.000" in messages[1]
     assert "skew_p95_ms=8.000" in messages[1]

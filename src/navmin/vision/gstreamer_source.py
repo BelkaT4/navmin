@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from threading import Lock
+from threading import Event, Lock, Thread
 from time import monotonic_ns
 from typing import Protocol
 from urllib.parse import urlsplit
@@ -20,6 +20,7 @@ from navmin.config.models import (
     RtspSourceConfig,
 )
 from navmin.contracts import FrameSourceTimestamp, FrameTimestampSource
+from navmin.vision.pi_capture_clock import PiCaptureClock
 
 from .pipeline import DecodedFrame
 
@@ -279,6 +280,9 @@ class _GStreamerDecodedFrameSource:
         self._failure: BaseException | None = None
         self._started = False
         self._state_lock = Lock()
+        self._capture_clock: PiCaptureClock | None = None
+        self._capture_clock_stop = Event()
+        self._capture_clock_thread: Thread | None = None
 
     @property
     def supports_reconnect(self) -> bool:
@@ -314,10 +318,11 @@ class _GStreamerDecodedFrameSource:
             try:
                 backend = self._backend_factory(
                     self.pipeline_description,
-                    lambda frame, transport_timestamp_ns: self._publish_frame(
+                    lambda frame, transport_timestamp_ns, capture_rtp_timestamp_ns=None: self._publish_frame(
                         session_id,
                         frame,
                         transport_timestamp_ns,
+                        capture_rtp_timestamp_ns,
                     ),
                     lambda error: self._record_failure(session_id, error),
                 )
@@ -349,6 +354,11 @@ class _GStreamerDecodedFrameSource:
         )
 
     def stop(self) -> None:
+        self._capture_clock_stop.set()
+        clock_thread = self._capture_clock_thread
+        if clock_thread is not None:
+            clock_thread.join(timeout=2.0)
+            self._capture_clock_thread = None
         with self._state_lock:
             backend = self._backend
             was_started = self._started
@@ -374,6 +384,7 @@ class _GStreamerDecodedFrameSource:
         session_id: int,
         frame: np.ndarray,
         transport_timestamp_ns: int | None,
+        capture_rtp_timestamp_ns: int | None = None,
     ) -> None:
         if not isinstance(frame, np.ndarray):
             self._record_failure(
@@ -434,6 +445,15 @@ class _GStreamerDecodedFrameSource:
                 # Sensor mode either publishes a valid PTS or switches the whole
                 # source session to receive-time before reaching this boundary.
                 return
+            capture_mapping = (
+                self._capture_clock.map_pts(
+                    capture_rtp_timestamp_ns, self._capture_clock.now_ns()
+                )
+                if self._capture_clock is not None
+                and capture_rtp_timestamp_ns is not None
+                and self._active_frame_timestamp_source is FrameTimestampSource.SENSOR_RTP_PTS
+                else None
+            )
             self._latest.publish(
                 DecodedFrame(
                     image=owned,
@@ -444,6 +464,8 @@ class _GStreamerDecodedFrameSource:
                         source=self._active_frame_timestamp_source,
                         timestamp_ns=source_timestamp_ns,
                     ),
+                    capture_started_pc_ns=(None if capture_mapping is None else capture_mapping[0]),
+                    capture_time_uncertainty_ns=(None if capture_mapping is None else capture_mapping[1]),
                 )
             )
 
@@ -518,6 +540,36 @@ class GStreamerRtpJpegSource(_GStreamerDecodedFrameSource):
             backend_factory=backend_factory,
         )
 
+    def set_capture_clock(self, capture_clock: PiCaptureClock) -> None:
+        if self.started:
+            raise RuntimeError("capture clock must be attached before source start")
+        self._capture_clock = capture_clock
+        self.pipeline_description = self.pipeline_description.replace(
+            "! rtpjpegdepay ", "! rtpjpegdepay name=rtp_capture_depay ",
+        )
+
+    def start(self) -> None:
+        if self._capture_clock is not None and not self.started:
+            self._capture_clock.invalidate()
+        super().start()
+        if self._capture_clock is not None and self._capture_clock_thread is None:
+            self._capture_clock_stop = Event()
+            self._capture_clock_thread = Thread(
+                target=self._refresh_capture_clock,
+                name="pi-capture-clock",
+                daemon=True,
+            )
+            self._capture_clock_thread.start()
+
+    def _refresh_capture_clock(self) -> None:
+        assert self._capture_clock is not None
+        while not self._capture_clock_stop.is_set():
+            try:
+                self._capture_clock.refresh()
+            except (OSError, ValueError, TypeError):
+                self._capture_clock.invalidate()
+            self._capture_clock_stop.wait(5.0)
+
 
 class GStreamerRtspSource(_GStreamerDecodedFrameSource):
     """H.264 RTSP source exposing only the freshest decoded BGR frame."""
@@ -565,6 +617,14 @@ class _PyGObjectGstBackend:
         if self._sink is None:
             raise CameraSourceError("GStreamer pipeline does not expose appsink 'sink'")
         self._sink.connect("new-sample", self._on_new_sample)
+        self._rtp_capture_depay = self._pipeline.get_by_name("rtp_capture_depay")
+        self._capture_pts_lock = Lock()
+        self._capture_pts_by_gst_pts: dict[int, int] = {}
+        if self._rtp_capture_depay is not None:
+            pad = self._rtp_capture_depay.get_static_pad("sink")
+            if pad is None:
+                raise CameraSourceError("RTP capture probe pad is unavailable")
+            pad.add_probe(Gst.PadProbeType.BUFFER, self._on_rtp_packet)
         self._selected_rtsp_stream_num: int | None = None
         self._rtsp_source = self._pipeline.get_by_name("rtsp_source")
         self._rtsp_select_stream_handler_id: int | None = None
@@ -622,8 +682,36 @@ class _PyGObjectGstBackend:
         except CameraSourceError as exc:
             self._on_failure(exc)
             return Gst.FlowReturn.ERROR
-        self._on_frame(frame, transport_timestamp_ns)
+        if self._rtp_capture_depay is None:
+            self._on_frame(frame, transport_timestamp_ns)
+        else:
+            with self._capture_pts_lock:
+                capture_pts_ns = self._capture_pts_by_gst_pts.pop(transport_timestamp_ns, None)
+            self._on_frame(frame, transport_timestamp_ns, capture_pts_ns)
         return Gst.FlowReturn.OK
+
+    def _on_rtp_packet(self, _pad, info):
+        buffer = info.get_buffer()
+        if buffer is None:
+            return self._Gst.PadProbeReturn.OK
+        gst_pts = _transport_timestamp_ns(self._Gst, buffer)
+        if gst_pts is None:
+            return self._Gst.PadProbeReturn.OK
+        success, mapping = buffer.map(self._Gst.MapFlags.READ)
+        if not success:
+            return self._Gst.PadProbeReturn.OK
+        try:
+            data = mapping.data
+            if len(data) < 12 or data[0] >> 6 != 2:
+                return self._Gst.PadProbeReturn.OK
+            rtp_timestamp = int.from_bytes(data[4:8], "big")
+        finally:
+            buffer.unmap(mapping)
+        with self._capture_pts_lock:
+            self._capture_pts_by_gst_pts[gst_pts] = rtp_timestamp * 1_000_000_000 // 90_000
+            if len(self._capture_pts_by_gst_pts) > 128:
+                self._capture_pts_by_gst_pts.pop(next(iter(self._capture_pts_by_gst_pts)))
+        return self._Gst.PadProbeReturn.OK
 
     def _copy_sample_frame(self, sink) -> tuple[np.ndarray, int | None]:
         Gst = self._Gst

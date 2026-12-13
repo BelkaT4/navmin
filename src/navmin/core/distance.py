@@ -10,6 +10,7 @@ class DistanceMeasurementMode(Enum):
     CONSTANT = "constant"
     STEREO_EXACT = "stereo-exact"
     STEREO_TIMESTAMP = "stereo-timestamp"
+    STEREO_DUAL_DETECTOR = "stereo-dual-detector"
 
 
 def quantize_constant_distance(value_m: float) -> int:

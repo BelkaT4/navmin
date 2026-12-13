@@ -36,6 +36,8 @@ class FramePacket:
     receive_timestamp_ns: int
     image: np.ndarray
     source_timestamp: FrameSourceTimestamp | None = None
+    capture_started_pc_ns: int | None = None
+    capture_time_uncertainty_ns: int | None = None
 
 
 @dataclass(frozen=True)

@@ -81,7 +81,11 @@ from navmin.vision.focus_feedback import (
     FocusFeedbackMode,
     FocusFeedbackState,
 )
-from navmin.vision.processor import VisionProcessorSelection, VisionTrackingDiagnostics
+from navmin.vision.processor import (
+    DEFAULT_VISION_PROCESSOR_CLASS,
+    VisionProcessorSelection,
+    VisionTrackingDiagnostics,
+)
 
 from .backlash_calibration_window import BacklashCalibrationWindow
 from .bridge import CameraUiBinding, UiStatePump
@@ -106,6 +110,7 @@ _DISTANCE_MODE_OPTIONS = (
     (DistanceMeasurementMode.CONSTANT, "Константа"),
     (DistanceMeasurementMode.STEREO_EXACT, "Стерео — точная пара"),
     (DistanceMeasurementMode.STEREO_TIMESTAMP, "Стерео — по времени"),
+    (DistanceMeasurementMode.STEREO_DUAL_DETECTOR, "Два детектора"),
 )
 _DISTANCE_MODE_INDEX = {
     mode: index for index, (mode, _label) in enumerate(_DISTANCE_MODE_OPTIONS)
@@ -210,6 +215,12 @@ class MainWindow(QMainWindow):
         apply_vision_processor_selection: (
             Callable[[CameraRole, VisionProcessorSelection], None] | None
         ) = None,
+        apply_temporary_vision_processor_selection: (
+            Callable[[CameraRole, VisionProcessorSelection], None] | None
+        ) = None,
+        apply_temporary_vision_processing_scope: (
+            Callable[[ProcessingScope, CameraRole], None] | None
+        ) = None,
         tracking_visualization_config: TrackingVisualizationConfig | None = None,
         recording_runtime: RecordingRuntime | None = None,
         start_recording: Callable[[CameraRole, int, int], RecordingSessionInfo] | None = None,
@@ -237,6 +248,7 @@ class MainWindow(QMainWindow):
         frame_preparer: Callable[[VisionResult], PreparedVisionFrame] = prepare_vision_frame,
         start_timer: bool = True,
         start_fullscreen: bool = True,
+        pi_camera_settings_controller=None,
     ) -> None:
         super().__init__()
         binding_roles = set(camera_bindings)
@@ -272,6 +284,11 @@ class MainWindow(QMainWindow):
         self._apply_vt11_ui_config = apply_vt11_ui_config
         self._vision_processing_scope = vision_processing_scope
         self._apply_vision_processing_scope = apply_vision_processing_scope
+        self._vision_processor_selections = dict(vision_processor_selections or {})
+        self._apply_vision_processor_selection = apply_vision_processor_selection
+        self._apply_temporary_vision_processor_selection = apply_temporary_vision_processor_selection
+        self._apply_temporary_vision_processing_scope = apply_temporary_vision_processing_scope
+        self._dual_detector_previous: tuple[ProcessingScope, dict[CameraRole, VisionProcessorSelection]] | None = None
         self._focus_feedback_state_provider = focus_feedback_state_provider
         self._set_focus_feedback_mode_callback = set_focus_feedback_mode
         self._show_stereo_right_camera = bool(
@@ -592,6 +609,10 @@ class MainWindow(QMainWindow):
                 if self._set_focus_feedback_mode_callback is not None
                 else None
             ),
+            pi_camera_settings_controller=pi_camera_settings_controller,
+            distance_mode=mediator.distance_mode,
+            distance_mode_options=_DISTANCE_MODE_OPTIONS,
+            on_distance_mode_changed=self._set_distance_mode_from_settings,
             operator_input_config=self._ui_config.input,
             on_operator_input_config_changed=self._set_operator_input_config,
             on_capture_input_binding=self._start_input_binding_capture,
@@ -600,7 +621,11 @@ class MainWindow(QMainWindow):
                 mediator.set_use_camera_time_for_tracking
             ),
             vision_processor_selections=vision_processor_selections,
-            on_apply_vision_processor_selection=apply_vision_processor_selection,
+            on_apply_vision_processor_selection=(
+                self._select_vision_processor
+                if self._apply_vision_processor_selection is not None
+                else None
+            ),
             available_cameras=self._available_cameras,
             on_show_motion_calibration=(
                 self.show_motion_calibration_window
@@ -879,6 +904,14 @@ class MainWindow(QMainWindow):
             raise
 
     def _apply_processing_scope(self) -> None:
+        if (
+            self._dual_detector_previous is not None
+            and self._apply_temporary_vision_processing_scope is not None
+        ):
+            self._apply_temporary_vision_processing_scope(
+                self._vision_processing_scope, self._mediator.main_camera
+            )
+            return
         if self._apply_vision_processing_scope is None:
             return
         self._apply_vision_processing_scope(
@@ -1166,8 +1199,62 @@ class MainWindow(QMainWindow):
         if not 0 <= index < len(_DISTANCE_MODE_OPTIONS):
             return
         mode, _label = _DISTANCE_MODE_OPTIONS[index]
+        self._set_dual_detector_mode(mode is DistanceMeasurementMode.STEREO_DUAL_DETECTOR)
         self._mediator.set_distance_mode(mode)
+        self.operator_window.set_stereo_distance_mode(mode)
         self._refresh_distance_presentation()
+
+    def _set_distance_mode_from_settings(self, mode: DistanceMeasurementMode) -> None:
+        self.distance_mode_combo.setCurrentIndex(_DISTANCE_MODE_INDEX[mode])
+
+    def _select_vision_processor(
+        self, camera: CameraRole, selection: VisionProcessorSelection
+    ) -> None:
+        if self._apply_vision_processor_selection is None:
+            return
+        self._apply_vision_processor_selection(camera, selection)
+        self._vision_processor_selections[camera] = selection
+
+    def _set_dual_detector_mode(self, enabled: bool) -> None:
+        if enabled and self._dual_detector_previous is None:
+            previous = {
+                camera: self._vision_processor_selections[camera]
+                for camera in (CameraRole.STEREO_LEFT, CameraRole.STEREO_RIGHT)
+                if camera in self._vision_processor_selections
+            }
+            self._dual_detector_previous = (self._vision_processing_scope, previous)
+            legacy = VisionProcessorSelection(DEFAULT_VISION_PROCESSOR_CLASS, "default")
+            for camera in previous:
+                self._select_temporary_vision_processor(camera, legacy)
+            self._set_temporary_processing_scope(ProcessingScope.MAIN_AND_PREVIEW)
+        elif not enabled and self._dual_detector_previous is not None:
+            scope, selections = self._dual_detector_previous
+            self._dual_detector_previous = None
+            for camera, selection in selections.items():
+                self._select_temporary_vision_processor(camera, selection)
+            self._set_temporary_processing_scope(scope)
+
+    def _select_temporary_vision_processor(
+        self, camera: CameraRole, selection: VisionProcessorSelection
+    ) -> None:
+        callback = (
+            self._apply_temporary_vision_processor_selection
+            or self._apply_vision_processor_selection
+        )
+        if callback is not None:
+            callback(camera, selection)
+            self._vision_processor_selections[camera] = selection
+            self.operator_window.show_runtime_detector_selection(camera, selection)
+
+    def _set_temporary_processing_scope(self, scope: ProcessingScope) -> None:
+        callback = self._apply_temporary_vision_processing_scope
+        if callback is None:
+            self._set_vision_processing_scope(scope)
+            self.operator_window.show_runtime_processing_scope(scope)
+            return
+        callback(scope, self._mediator.main_camera)
+        self._vision_processing_scope = scope
+        self.operator_window.show_runtime_processing_scope(scope)
 
     def _manual_distance_changed(self, value_m: int) -> None:
         if self._syncing_distance_controls:

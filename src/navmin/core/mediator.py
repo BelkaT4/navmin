@@ -604,6 +604,10 @@ class Mediator:
         if self._distance_mode is mode:
             return
         self._distance_mode = mode
+        if self._stereo_target_joiner is not None:
+            self._stereo_target_joiner.set_dual_detector_enabled(
+                mode is DistanceMeasurementMode.STEREO_DUAL_DETECTOR
+            )
         self._invalidate_distance_intent()
         self._refresh_stereo_join_target()
         self._refresh_manual_distance()
@@ -696,7 +700,7 @@ class Mediator:
             return False
         self._latest_results[camera] = result
         self._observe_camera_clock(result.frame)
-        if camera is CameraRole.STEREO_LEFT and self._stereo_target_joiner is not None:
+        if camera in (CameraRole.STEREO_LEFT, CameraRole.STEREO_RIGHT) and self._stereo_target_joiner is not None:
             self._stereo_target_joiner.offer_vision_result(result)
         if camera is self._main_camera and self._selected_target is not None:
             self._update_tracking_from_result(result)
@@ -2016,6 +2020,7 @@ class Mediator:
             self._distance_mode in (
                 DistanceMeasurementMode.STEREO_EXACT,
                 DistanceMeasurementMode.STEREO_TIMESTAMP,
+                DistanceMeasurementMode.STEREO_DUAL_DETECTOR,
             )
             and self._main_camera is CameraRole.STEREO_LEFT
             and target is not None
@@ -2086,6 +2091,10 @@ class Mediator:
         ) or (
             self._distance_mode is DistanceMeasurementMode.STEREO_TIMESTAMP
             and candidate.pairing_kind is StereoPairingKind.TIMESTAMP
+            and candidate.capture_id is None
+        ) or (
+            self._distance_mode is DistanceMeasurementMode.STEREO_DUAL_DETECTOR
+            and candidate.pairing_kind is StereoPairingKind.CAPTURE_DUAL
             and candidate.capture_id is None
         )
         if not mode_matches:

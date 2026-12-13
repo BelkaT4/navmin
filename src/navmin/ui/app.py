@@ -73,6 +73,12 @@ def run_ui(
     apply_vision_processor_selection: (
         Callable[[CameraRole, VisionProcessorSelection], None] | None
     ) = None,
+    apply_temporary_vision_processor_selection: (
+        Callable[[CameraRole, VisionProcessorSelection], None] | None
+    ) = None,
+    apply_temporary_vision_processing_scope: (
+        Callable[[ProcessingScope, CameraRole], None] | None
+    ) = None,
     recording_runtime: RecordingRuntime | None = None,
     start_recording: Callable[[CameraRole, int, int], RecordingSessionInfo] | None = None,
     motion_calibration_runtime: MotionCalibrationRuntime | None = None,
@@ -94,6 +100,7 @@ def run_ui(
     imu_states: LatestValue[ImuRuntimeState] | None = None,
     imu_controls: ImuCalibrationControls | None = None,
     show_diagnostic_clock: bool = False,
+    pi_camera_settings_controller=None,
     argv: Sequence[str] = (),
 ) -> int:
     """Run only the Qt UI; application composition owns all workers."""
@@ -129,6 +136,8 @@ def run_ui(
         set_focus_feedback_mode=set_focus_feedback_mode,
         vision_processor_selections=vision_processor_selections,
         apply_vision_processor_selection=apply_vision_processor_selection,
+        apply_temporary_vision_processor_selection=apply_temporary_vision_processor_selection,
+        apply_temporary_vision_processing_scope=apply_temporary_vision_processing_scope,
         recording_runtime=recording_runtime,
         start_recording=start_recording,
         motion_calibration_runtime=motion_calibration_runtime,
@@ -146,6 +155,7 @@ def run_ui(
         imu_states=imu_states,
         imu_controls=imu_controls,
         show_diagnostic_clock=show_diagnostic_clock,
+        pi_camera_settings_controller=pi_camera_settings_controller,
     )
     window.showFullScreen()
     return application.exec()

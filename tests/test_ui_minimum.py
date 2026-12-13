@@ -2502,6 +2502,7 @@ def test_distance_controls_follow_main_camera_and_preserve_runtime_mode(
         "Константа",
         "Стерео — точная пара",
         "Стерео — по времени",
+        "Два детектора",
     ]
     assert mediator.distance_mode is DistanceMeasurementMode.CONSTANT
     assert not window.distance_mode_combo.isEnabled()
@@ -2547,6 +2548,59 @@ def test_distance_controls_follow_main_camera_and_preserve_runtime_mode(
     assert window.distance_mode_combo.currentIndex() == 2
     assert window.distance_slider.isHidden()
     assert window.distance_value_label.text() == "—"
+    window.close()
+
+
+def test_dual_detector_mode_runs_legacy_on_both_and_restores_selection(
+    qt_application: QApplication,
+) -> None:
+    selections = {
+        CameraRole.STEREO_LEFT: VisionProcessorSelection("Vt11VisionProcessor", "day"),
+        CameraRole.STEREO_RIGHT: VisionProcessorSelection("Vt11VisionProcessor", "day"),
+    }
+    applied: list[tuple[CameraRole, VisionProcessorSelection]] = []
+    scopes: list[ProcessingScope] = []
+    window, mediator, _turret, _bindings, _states = _window(
+        qt_application,
+        include_right=True,
+        vision_processor_selections=selections,
+        apply_vision_processor_selection=lambda camera, selection: applied.append((camera, selection)),
+        vision_processing_scope=ProcessingScope.MAIN_ONLY,
+        apply_vision_processing_scope=lambda scope, _main: scopes.append(scope),
+    )
+    window.swap_main_preview()
+    window.distance_mode_combo.setCurrentIndex(3)
+    assert mediator.distance_mode is DistanceMeasurementMode.STEREO_DUAL_DETECTOR
+    assert [camera for camera, _selection in applied] == [
+        CameraRole.STEREO_LEFT, CameraRole.STEREO_RIGHT,
+    ]
+    assert all(selection.class_name == "Legacy14VisionProcessor" for _camera, selection in applied)
+    assert scopes[-1] is ProcessingScope.MAIN_AND_PREVIEW
+    window.distance_mode_combo.setCurrentIndex(0)
+    assert applied[-2:] == list(selections.items())
+    assert scopes[-1] is ProcessingScope.MAIN_ONLY
+    window.close()
+
+
+def test_stereo_settings_page_selects_and_tracks_distance_mode(
+    qt_application: QApplication,
+) -> None:
+    window, mediator, _turret, _bindings, _states = _window(
+        qt_application, include_right=True
+    )
+    operator = window.operator_window
+    stereo_row = next(
+        index for index in range(operator.navigation.count())
+        if operator.navigation.item(index).text() == "Стерео"
+    )
+    operator.navigation.setCurrentRow(stereo_row)
+    assert operator.pages.currentIndex() == stereo_row
+    combo = operator.stereo_distance_mode_combo
+    combo.setCurrentIndex(combo.findData(DistanceMeasurementMode.STEREO_DUAL_DETECTOR))
+    assert mediator.distance_mode is DistanceMeasurementMode.STEREO_DUAL_DETECTOR
+    assert window.distance_mode_combo.currentIndex() == 3
+    window.distance_mode_combo.setCurrentIndex(0)
+    assert combo.currentData() is DistanceMeasurementMode.CONSTANT
     window.close()
 
 
@@ -3832,6 +3886,8 @@ def test_operator_uses_horizontal_left_navigation_and_runtime_detector_selection
         for index in range(operator.navigation.count())
     ] == [
         "Камеры",
+        "Raspberry Pi",
+        "Стерео",
         "Турель",
         "Отслеживание",
         "Калибровка",
@@ -3842,8 +3898,8 @@ def test_operator_uses_horizontal_left_navigation_and_runtime_detector_selection
         isinstance(operator.pages.widget(index), QScrollArea)
         for index in range(operator.pages.count())
     )
-    operator.navigation.setCurrentRow(2)
-    assert operator.pages.currentIndex() == 2
+    operator.navigation.setCurrentRow(4)
+    assert operator.pages.currentIndex() == 4
 
     controls = operator.detector_controls[CameraRole.OVERVIEW]
     detector = controls["detector"]

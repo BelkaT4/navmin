@@ -1326,6 +1326,8 @@ def build_application_runtime(
                 return StereoPairingKind.EXACT
             if mode is DistanceMeasurementMode.STEREO_TIMESTAMP:
                 return StereoPairingKind.TIMESTAMP
+            if mode is DistanceMeasurementMode.STEREO_DUAL_DETECTOR:
+                return StereoPairingKind.CAPTURE_DUAL
             return None
 
         stereo_pairing_sink.set_active_pairing_kind_provider(active_pairing_kind)
