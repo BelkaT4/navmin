@@ -91,8 +91,8 @@
     },
     "feed-forward": {
       "enabled": true,
-      "gain-x": 0.8,
-      "gain-y": 0.8
+      "gain-x": 1.0,
+      "gain-y": 1.0
     },
     "prediction": {
       "enabled": true,
@@ -142,12 +142,12 @@
       }
     },
     "controller": {
-      "pid-kp-x": 3.0,
-      "pid-ki-x": 0.8,
-      "pid-kd-x": 0.0,
-      "pid-kp-y": 3.0,
-      "pid-ki-y": 0.8,
-      "pid-kd-y": 0.0,
+      "pid-kp-x": 2.0,
+      "pid-ki-x": 0.0,
+      "pid-kd-x": 1.0,
+      "pid-kp-y": 2.0,
+      "pid-ki-y": 0.0,
+      "pid-kd-y": 1.0,
       "pid-integral-limit-x-deg-s": 100.0,
       "pid-integral-limit-y-deg-s": 100.0
     },
