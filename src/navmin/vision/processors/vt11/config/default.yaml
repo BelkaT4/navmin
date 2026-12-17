@@ -138,10 +138,10 @@ tracking:
   motion_weight: 0.3
   size_weight: 0.1
   motion_sigma_px: 30.0
-  min_track_score: 0.48
-  min_identity_similarity: 0.42
+  min_track_score: 0.42
+  min_identity_similarity: 0.35
   min_confidence_gap: 0.02
-  lost_after_misses: 3
+  lost_after_misses: 5
   dynamic_search_enabled: true
   min_search_radius_px: 50
   max_search_radius_px: 180
@@ -209,8 +209,8 @@ tracking:
   hud_exit_min_identity: 0.52
   hud_exit_max_probability: 0.30
   drift_rescue_enabled: true
-  drift_rescue_min_motion_score: 0.92
-  drift_rescue_min_identity_similarity: 0.3
+  drift_rescue_min_motion_score: 0.88
+  drift_rescue_min_identity_similarity: 0.25
   drift_rescue_min_confidence_gap: 0.08
   drift_rescue_min_size_score: 0.04
   drift_rescue_max_prediction_error_px: 18.0
