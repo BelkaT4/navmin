@@ -20,6 +20,7 @@ from PyQt6.QtGui import (
     QPen,
     QPixmap,
     QResizeEvent,
+    QWheelEvent,
 )
 from PyQt6.QtWidgets import QPushButton, QWidget
 
@@ -52,6 +53,9 @@ _ACQUISITION_CANDIDATE_COLOR = QColor(80, 220, 120)
 _CONTROL_PREDICTION_COLOR = QColor(40, 185, 255)
 _CONTROL_PREDICTION_ENDPOINT_RADIUS_PX = 4.0
 _CALIBRATION_GUIDE_COLOR = QColor(60, 190, 255)
+_DIGITAL_ZOOM_MIN = 1.0
+_DIGITAL_ZOOM_MAX = 8.0
+_DIGITAL_ZOOM_STEP = 0.5
 
 _CAMERA_NAMES = {
     CameraRole.OVERVIEW: "Обзорная",
@@ -178,6 +182,47 @@ def rendered_image_rect(widget_size: QSize, source_size: QSize) -> QRectF:
         (widget_size.height() - height) / 2.0,
         width,
         height,
+    )
+
+
+def _zoomed_image_rect(
+    widget_size: QSize,
+    source_size: QSize,
+    zoom_factor: float,
+    anchor_point: tuple[float, float] | None,
+) -> QRectF:
+    """Scale the frame around one source-space anchor without changing source data."""
+    base_rect = rendered_image_rect(widget_size, source_size)
+    if base_rect.isEmpty() or zoom_factor <= 1.0:
+        return base_rect
+
+    source_width = source_size.width()
+    source_height = source_size.height()
+    if anchor_point is None:
+        anchor_x = (source_width - 1.0) / 2.0
+        anchor_y = (source_height - 1.0) / 2.0
+    else:
+        anchor_x, anchor_y = anchor_point
+        if not (
+            math.isfinite(anchor_x)
+            and math.isfinite(anchor_y)
+            and 0.0 <= anchor_x < source_width
+            and 0.0 <= anchor_y < source_height
+        ):
+            anchor_x = (source_width - 1.0) / 2.0
+            anchor_y = (source_height - 1.0) / 2.0
+
+    anchor_u = (anchor_x + 0.5) / source_width
+    anchor_v = (anchor_y + 0.5) / source_height
+    anchor_widget_x = base_rect.left() + anchor_u * base_rect.width()
+    anchor_widget_y = base_rect.top() + anchor_v * base_rect.height()
+    zoomed_width = base_rect.width() * zoom_factor
+    zoomed_height = base_rect.height() * zoom_factor
+    return QRectF(
+        anchor_widget_x - anchor_u * zoomed_width,
+        anchor_widget_y - anchor_v * zoomed_height,
+        zoomed_width,
+        zoomed_height,
     )
 
 
@@ -327,6 +372,7 @@ class VideoView(QWidget):
         self._show_search_region = False
         self._show_best_candidate = False
         self._show_control_prediction = False
+        self._zoom_factor = _DIGITAL_ZOOM_MIN
         self._stale = False
         self._fps_generation: int | None = None
         self._fps_samples: deque[tuple[int, int]] = deque(maxlen=32)
@@ -423,6 +469,7 @@ class VideoView(QWidget):
         if camera is self._camera:
             return
         self._camera = camera
+        self._zoom_factor = _DIGITAL_ZOOM_MIN
         self._reset_fps()
         self._target_distance = None
         self._aim_point = None
@@ -673,7 +720,13 @@ class VideoView(QWidget):
     def rendered_rect(self) -> QRectF:
         if self._prepared is None:
             return QRectF()
-        return rendered_image_rect(self.size(), self._prepared.pixmap.size())
+        zoom_factor = _DIGITAL_ZOOM_MIN if self._preview else self._zoom_factor
+        return _zoomed_image_rect(
+            self.size(),
+            self._prepared.pixmap.size(),
+            zoom_factor,
+            self._aim_point,
+        )
 
     def interaction_allowed(
         self,
@@ -713,6 +766,24 @@ class VideoView(QWidget):
         if button is not None:
             button.move(max(0, self.width() - button.width() - 8), 8)
         super().resizeEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self._preview:
+            super().wheelEvent(event)
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            super().wheelEvent(event)
+            return
+        step = _DIGITAL_ZOOM_STEP if delta > 0 else -_DIGITAL_ZOOM_STEP
+        zoom_factor = min(
+            _DIGITAL_ZOOM_MAX,
+            max(_DIGITAL_ZOOM_MIN, self._zoom_factor + step),
+        )
+        if zoom_factor != self._zoom_factor:
+            self._zoom_factor = zoom_factor
+            self.update()
+        event.accept()
 
     def _apply_swap_button_style(self) -> None:
         button = self.swap_button
@@ -780,8 +851,9 @@ class VideoView(QWidget):
             self._draw_objects(painter, display_rect, prepared.result)
             self._draw_reticle(painter, display_rect, prepared.result)
             if self._stale:
-                painter.fillRect(display_rect, QColor(0, 0, 0, 110))
-                self._draw_center_message(painter, display_rect, STALE_MESSAGE)
+                visible_rect = display_rect.intersected(QRectF(self.rect()))
+                painter.fillRect(visible_rect, QColor(0, 0, 0, 110))
+                self._draw_center_message(painter, visible_rect, STALE_MESSAGE)
         else:
             self._draw_center_message(painter, QRectF(self.rect()), "ОЖИДАНИЕ КАДРА")
         self._draw_camera_and_status(painter)

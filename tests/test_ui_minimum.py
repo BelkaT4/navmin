@@ -105,6 +105,7 @@ from navmin.ui import (
 )
 from navmin.ui.input_runtime import OperatorInputSnapshot
 from navmin.ui.video_view import (
+    _zoomed_image_rect,
     map_bbox_to_widget,
     map_source_radius_to_widget,
     map_source_to_widget,
@@ -1369,6 +1370,31 @@ def test_rendered_rect_and_widget_mapping_cover_letterbox_boundaries() -> None:
     assert map_widget_to_source(QPointF(200, 100), rect, QSize(100, 50)) is None
 
 
+def test_zoomed_rect_keeps_off_center_aim_point_fixed_and_scales_overlays() -> None:
+    widget_size = QSize(200, 200)
+    source_size = QSize(100, 50)
+    aim_point = (74.5, 14.5)
+    base_rect = rendered_image_rect(widget_size, source_size)
+    zoomed_rect = _zoomed_image_rect(widget_size, source_size, 4.0, aim_point)
+
+    base_aim = map_source_to_widget(aim_point, base_rect, source_size)
+    zoomed_aim = map_source_to_widget(aim_point, zoomed_rect, source_size)
+    assert base_aim == QPointF(150.0, 80.0)
+    assert zoomed_aim == base_aim
+    assert (
+        zoomed_rect.width(),
+        zoomed_rect.height(),
+    ) == pytest.approx((800.0, 400.0))
+
+    bbox = BBox(10, 5, 20, 10)
+    base_bbox = map_bbox_to_widget(bbox, base_rect, source_size)
+    zoomed_bbox = map_bbox_to_widget(bbox, zoomed_rect, source_size)
+    assert base_bbox is not None
+    assert zoomed_bbox is not None
+    assert zoomed_bbox.width() == pytest.approx(base_bbox.width() * 4.0)
+    assert zoomed_bbox.height() == pytest.approx(base_bbox.height() * 4.0)
+
+
 def test_source_to_widget_and_reticle_geometry_keep_center_clear() -> None:
     display_rect = rendered_image_rect(QSize(200, 200), QSize(100, 50))
     center = map_source_to_widget((49.5, 24.5), display_rect, QSize(100, 50))
@@ -2188,6 +2214,171 @@ def test_main_reticle_draw_uses_red_three_pixel_pen_and_preview_draws_none(
     assert preview_painter.lines == []
     main.close()
     preview.close()
+
+
+def test_main_video_wheel_zoom_is_bounded_and_preview_ignores_wheel(
+    qt_application: QApplication,
+) -> None:
+    result = _result(CameraRole.OVERVIEW, 1)
+    prepared = prepare_vision_frame(result)
+    preview_prepared = prepare_vision_frame(_result(CameraRole.STEREO_LEFT, 1))
+    main = VideoView(
+        camera=CameraRole.OVERVIEW,
+        preview=False,
+        stale_timeout_ns=500_000_000,
+    )
+    preview = VideoView(
+        camera=CameraRole.STEREO_LEFT,
+        preview=True,
+        stale_timeout_ns=500_000_000,
+    )
+    main.resize(200, 200)
+    preview.resize(200, 200)
+    main.set_prepared_frame(prepared)
+    preview.set_prepared_frame(preview_prepared)
+    main.set_aim_point((74.5, 14.5))
+
+    def send_wheel(view: VideoView, delta: int) -> None:
+        event = QWheelEvent(
+            QPointF(100.0, 100.0),
+            QPointF(100.0, 100.0),
+            QPoint(),
+            QPoint(0, delta),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.ScrollUpdate,
+            False,
+        )
+        QApplication.sendEvent(view, event)
+
+    assert main._zoom_factor == 1.0
+    send_wheel(main, 120)
+    assert main._zoom_factor == 1.5
+    assert main.rendered_rect().width() == pytest.approx(300.0)
+
+    for _ in range(20):
+        send_wheel(main, 120)
+    assert main._zoom_factor == 8.0
+
+    for _ in range(20):
+        send_wheel(main, -120)
+    assert main._zoom_factor == 1.0
+
+    send_wheel(preview, 120)
+    assert preview._zoom_factor == 1.0
+    assert preview.rendered_rect() == rendered_image_rect(
+        preview.size(), preview_prepared.pixmap.size()
+    )
+
+    send_wheel(main, 120)
+    assert main._zoom_factor == 1.5
+    main.set_camera(CameraRole.STEREO_LEFT)
+    assert main._zoom_factor == 1.0
+    main.close()
+    preview.close()
+
+
+def test_zoom_keeps_reticle_size_and_bbox_pen_width_in_widget_pixels(
+    qt_application: QApplication,
+) -> None:
+    result = _result(CameraRole.OVERVIEW, 1)
+    view = VideoView(
+        camera=CameraRole.OVERVIEW,
+        preview=False,
+        stale_timeout_ns=500_000_000,
+    )
+    view.resize(200, 200)
+    view.set_prepared_frame(prepare_vision_frame(result))
+    view.set_aim_point((74.5, 14.5))
+
+    before_reticle = _OverlayPainterSpy()
+    before_objects = _OverlayPainterSpy()
+    view._draw_reticle(before_reticle, view.rendered_rect(), result)
+    view._draw_objects(before_objects, view.rendered_rect(), result)
+
+    for _ in range(2):
+        event = QWheelEvent(
+            QPointF(100.0, 100.0),
+            QPointF(100.0, 100.0),
+            QPoint(),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.ScrollUpdate,
+            False,
+        )
+        QApplication.sendEvent(view, event)
+    assert view._zoom_factor == 2.0
+
+    after_reticle = _OverlayPainterSpy()
+    after_objects = _OverlayPainterSpy()
+    view._draw_reticle(after_reticle, view.rendered_rect(), result)
+    view._draw_objects(after_objects, view.rendered_rect(), result)
+
+    before_lines = [
+        (line.x1(), line.y1(), line.x2(), line.y2())
+        for line, _pen in before_reticle.lines
+    ]
+    after_lines = [
+        (line.x1(), line.y1(), line.x2(), line.y2())
+        for line, _pen in after_reticle.lines
+    ]
+    assert after_lines == before_lines
+    assert {pen.width() for _line, pen in before_reticle.lines} == {3, 5}
+    assert {pen.width() for _line, pen in after_reticle.lines} == {3, 5}
+
+    before_bbox, before_pen = before_objects.rects[0]
+    after_bbox, after_pen = after_objects.rects[0]
+    assert after_bbox.width() == pytest.approx(before_bbox.width() * 2.0)
+    assert after_bbox.height() == pytest.approx(before_bbox.height() * 2.0)
+    assert before_pen.width() == 2
+    assert after_pen.width() == 2
+    view.close()
+
+
+def test_zoomed_main_click_maps_to_original_frame_coordinates(
+    qt_application: QApplication,
+) -> None:
+    result = _result(CameraRole.OVERVIEW, 1)
+    calls: list[tuple[VisionResult, float, float]] = []
+    view = VideoView(
+        camera=CameraRole.OVERVIEW,
+        preview=False,
+        stale_timeout_ns=500_000_000,
+        on_main_click=lambda item, x, y: calls.append((item, x, y)),
+    )
+    view.resize(200, 200)
+    view.set_prepared_frame(prepare_vision_frame(result))
+    view.set_aim_point((74.5, 14.5))
+    view.show()
+    qt_application.processEvents()
+
+    for _ in range(2):
+        event = QWheelEvent(
+            QPointF(100.0, 100.0),
+            QPointF(100.0, 100.0),
+            QPoint(),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.ScrollUpdate,
+            False,
+        )
+        QApplication.sendEvent(view, event)
+
+    assert view._zoom_factor == 2.0
+    assert (
+        view.rendered_rect().left(),
+        view.rendered_rect().top(),
+        view.rendered_rect().width(),
+        view.rendered_rect().height(),
+    ) == pytest.approx((-150.0, 20.0, 400.0, 200.0))
+
+    QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=QPoint(100, 100))
+    assert len(calls) == 1
+    assert calls[0][0] is result
+    assert calls[0][1:] == pytest.approx((62.5, 20.0))
+    view.close()
 
 
 def test_main_reticle_uses_aiming_fallback_and_clears_on_generation_boundary(

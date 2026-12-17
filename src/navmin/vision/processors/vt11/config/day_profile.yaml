@@ -31,11 +31,11 @@ overrides:
     identity_weight: 0.6
     motion_weight: 0.3
     size_weight: 0.1
-    min_track_score: 0.48
-    min_identity_similarity: 0.42
+    min_track_score: 0.42
+    min_identity_similarity: 0.35
     motion_sigma_px: 30.0
     prediction_error_warn_px: 35.0
-    drift_rescue_min_motion_score: 0.92
+    drift_rescue_min_motion_score: 0.88
     motion_break_error_px: 105.0
     global_shift_trigger_error_px: 70.0
     warmup_max_unexplained_jump_px: 75.0
